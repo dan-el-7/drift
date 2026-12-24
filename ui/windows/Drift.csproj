@@ -71,6 +71,13 @@
     <PackageReference Include="Velopack" Version="1.2.161" />
   </ItemGroup>
 
+  <!-- Trimming can't see what XAML and Win2D reach through WinRT: it cut a type the Send button (a
+       CanvasControl made in code) needs, and the packaged 0.2.9 died on startup while dev builds ran. -->
+  <ItemGroup>
+    <TrimmerRootAssembly Include="Microsoft.WinUI" />
+    <TrimmerRootAssembly Include="Microsoft.Graphics.Canvas.Interop" />
+  </ItemGroup>
+
   <!-- One design source of truth, shared with the Linux UI. -->
   <ItemGroup>
     <Content Include="..\..\design\motion.json" Link="design\motion.json" CopyToOutputDirectory="PreserveNewest" />

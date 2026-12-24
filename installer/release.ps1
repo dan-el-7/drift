@@ -34,6 +34,14 @@ dotnet publish ui\windows\Drift.csproj -c Release -p:Platform=x64 -r win-x64 --s
 if ($LASTEXITCODE) { throw "dotnet publish failed" }
 if (-not (Test-Path (Join-Path $pub "drift_ffi.dll"))) { throw "drift_ffi.dll missing from the publish folder" }
 
+# What ships is trimmed, unlike a dev build, so start exactly that: it must still be there after a while.
+Write-Host "smoke test: the packaged app starts and stays open"
+$try = Start-Process (Join-Path $pub "Drift.exe") "--mock" -PassThru
+$null = $try.Handle
+if ($try.WaitForExit(15000)) { throw "the packaged app exited by itself (code $($try.ExitCode)); see %APPDATA%\Drift\crash.log" }
+$try.Kill()
+$try.WaitForExit()
+
 Write-Host "splash"
 python -I installer\splash.py ui\windows\Assets\Fonts\Geist-Variable.ttf installer\splash.gif
 if ($LASTEXITCODE) { throw "splash render failed" }
