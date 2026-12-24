@@ -20,7 +20,7 @@ fn tmpdir(tag: &str) -> PathBuf {
 }
 
 fn ident(id: &[u8; 4]) -> LocalIdentity {
-    LocalIdentity { endpoint_id: *id, device_key: None, wifi_direct_device_name: None, os: OsType::Windows }
+    LocalIdentity { endpoint_id: *id, device_key: None, wifi_direct_device_name: None, os: OsType::Windows, mode: None }
 }
 
 fn recv_cfg(dir: PathBuf) -> ReceiveConfig {
@@ -367,4 +367,173 @@ async fn stock_senders_are_not_trusted() {
     let (r_key, r_drift, _s_key, _rid, _sid) = trust_session(false).await;
     assert!(!r_drift, "no Drift tag");
     assert_eq!(r_key, None, "no device key from a stock sender");
+}
+
+/// Drift to Drift. `cut_after`: stop delivering to the receiver after this many bytes and hang up a
+/// moment later, as a link that dies with data still on the way.
+async fn drift_share(files: Vec<PathBuf>, out: PathBuf, cut_after: Option<usize>) -> (anyhow::Result<()>, Vec<SendEvent>, Vec<ReceiveEvent>) {
+    let (a, a_far) = tokio::io::duplex(1 << 23);
+    let (b_far, b) = tokio::io::duplex(1 << 20);
+    let link = tokio::spawn(async move {
+        let (mut a_far, mut b_far) = (a_far, b_far);
+        match cut_after {
+            None => { let _ = tokio::io::copy_bidirectional(&mut a_far, &mut b_far).await; }
+            Some(n) => { let _ = tokio::time::timeout(Duration::from_secs(3), stalling_proxy(a_far, b_far, n)).await; }
+        }
+    });
+    let (rx_local, tx_local) = (ident(b"RECV"), ident(b"SEND"));
+    let (rev_tx, mut rev_rx) = mpsc::unbounded_channel();
+    let receiver = tokio::spawn(async move {
+        let conn = drift_net::accept(b, &rx_local).await.expect("accept");
+        let mut cfg = recv_cfg(out);
+        cfg.stall_timeout = Duration::from_millis(500);
+        drift_net::receive::run(conn, &rx_local, &cfg, Arc::new(NoPlatform), rev_tx).await
+    });
+    let (sev_tx, mut sev_rx) = mpsc::unbounded_channel();
+    let sender = tokio::spawn(async move {
+        let info = EndpointInfo::new_drift("Drift PC", DeviceType::Laptop).encode();
+        let mut conn = drift_net::send::connect(a, &tx_local, &info, &drift_net::send::default_offer()).await.expect("connect");
+        conn.peer_drift = true;
+        conn.bootstrap_lan = true;
+        drift_net::send::run(conn, &tx_local, files, Arc::new(NoPlatform), Arc::new(Health::default()), None, sev_tx, None).await
+    });
+    let mut r = vec![];
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(20), rev_rx.recv()).await {
+        match ev {
+            ReceiveEvent::Request { decision, .. } => { let _ = decision.send(true); }
+            ev => r.push(ev),
+        }
+    }
+    let _ = receiver.await;
+    let result = tokio::time::timeout(Duration::from_secs(20), sender).await.expect("sender hung").unwrap();
+    link.abort();
+    let mut s = vec![];
+    while let Ok(ev) = sev_rx.try_recv() { s.push(ev); }
+    (result, s, r)
+}
+
+fn blob(n: usize) -> Vec<u8> {
+    (0..n as u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_arrives_with_its_structure() {
+    let src = tmpdir("src-folder");
+    let out = tmpdir("out-folder");
+    let trip = src.join("Trip");
+    std::fs::create_dir_all(trip.join("Day 1/raw")).unwrap();
+    std::fs::create_dir_all(trip.join("nothing here")).unwrap();
+    std::fs::write(trip.join("plan.txt"), b"plan").unwrap();
+    std::fs::write(trip.join(".hidden"), b"dot").unwrap();
+    std::fs::write(trip.join("empty.bin"), b"").unwrap();
+    std::fs::write(trip.join("Day 1/raw/a.bin"), blob(700_000)).unwrap();
+    std::fs::write(trip.join("Day 1/plan.txt"), b"other plan").unwrap();
+    std::fs::create_dir_all(out.join("Trip")).unwrap(); // one from before: left alone
+
+    let (res, s, r) = drift_share(vec![trip], out.clone(), None).await;
+    res.unwrap();
+    let got = out.join("Trip (1)");
+    assert_eq!(std::fs::read(got.join("plan.txt")).unwrap(), b"plan");
+    assert_eq!(std::fs::read(got.join(".hidden")).unwrap(), b"dot");
+    assert_eq!(std::fs::read(got.join("empty.bin")).unwrap(), b"");
+    assert_eq!(std::fs::read(got.join("Day 1/raw/a.bin")).unwrap(), blob(700_000));
+    assert_eq!(std::fs::read(got.join("Day 1/plan.txt")).unwrap(), b"other plan");
+    assert_eq!(std::fs::read_dir(out.join("Trip")).unwrap().count(), 0, "an older folder isn't mixed into");
+    assert!(r.iter().any(|e| matches!(e, ReceiveEvent::Completed)));
+    let mut saved: Vec<usize> = s.iter().filter_map(|e| match e { SendEvent::FileSaved { index } => Some(*index), _ => None }).collect();
+    saved.sort();
+    assert_eq!(saved, [0, 1, 2, 3, 4], "the receiver confirms every file: {s:?}");
+}
+
+/// Everything was written, but the link died with the last of it on the way: that's a failure, and the
+/// sender knows which files did arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_lost_at_the_end_is_not_a_success() {
+    let src = tmpdir("src-cut");
+    let out = tmpdir("out-cut");
+    let (a, b) = (src.join("a.bin"), src.join("b.bin"));
+    std::fs::write(&a, blob(500_000)).unwrap();
+    std::fs::write(&b, blob(3_000_000)).unwrap();
+    let (res, s, _r) = drift_share(vec![a, b], out, Some(2_000_000)).await;
+    assert!(res.is_err(), "reported as sent: {s:?}");
+    assert!(!s.iter().any(|e| matches!(e, SendEvent::Completed)));
+    assert!(s.iter().any(|e| matches!(e, SendEvent::FileSaved { index: 0 })), "{s:?}");
+    assert!(!s.iter().any(|e| matches!(e, SendEvent::FileSaved { index: 1 })), "{s:?}");
+}
+
+/// A direct link that's just this machine: the receiver "hosts" it, the sender "joins" it.
+struct Loopback(Arc<std::sync::atomic::AtomicUsize>);
+impl drift_net::Platform for Loopback {
+    fn host_group(&self) -> drift_net::upgrade::BoxFuture<'_, anyhow::Result<drift_net::upgrade::HostedGroup>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            Ok(drift_net::upgrade::HostedGroup { ssid: "DIRECT-test".into(), password: "12345678".into(), ip: std::net::Ipv4Addr::LOCALHOST, device_name: Some("test".into()), frequency: 5180, guard: Box::new(()) })
+        })
+    }
+    fn join_group(&self, _name: String, _pin: String) -> drift_net::upgrade::BoxFuture<'_, anyhow::Result<drift_net::upgrade::JoinedGroup>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(drift_net::upgrade::JoinedGroup { remote_ip: "127.0.0.1".into(), local_ip: "127.0.0.1".into(), guard: Box::new(()) }) })
+    }
+}
+
+/// One share between two Drift devices with these modes; returns the modes each side settled on, the link
+/// it ended on, and how often either side touched Wi-Fi Direct.
+async fn share_with_modes(tx_mode: drift_net::mode::Mode, rx_mode: drift_net::mode::Mode, tag: &str) -> (Option<drift_net::mode::Mode>, Option<drift_net::mode::Mode>, Vec<&'static str>, usize) {
+    let (src, out) = (tmpdir(&format!("src-{tag}")), tmpdir(&format!("out-{tag}")));
+    let f = src.join("a.bin");
+    std::fs::write(&f, blob(6_000_000)).unwrap();
+    let touched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (a, b) = tokio::io::duplex(1 << 20);
+    let (mut rx_local, mut tx_local) = (ident(b"RECV"), ident(b"SEND"));
+    (rx_local.mode, tx_local.mode) = (Some(rx_mode), Some(tx_mode));
+    let (rev_tx, mut rev_rx) = mpsc::unbounded_channel();
+    let (p1, p2, dir) = (Arc::new(Loopback(touched.clone())), Arc::new(Loopback(touched.clone())), out.clone());
+    let receiver = tokio::spawn(async move {
+        let conn = drift_net::accept(b, &rx_local).await.expect("accept");
+        let mut cfg = recv_cfg(dir);
+        cfg.ladder = vec![drift_net::Rung::PcHostedDirect];
+        drift_net::receive::run(conn, &rx_local, &cfg, p1, rev_tx).await
+    });
+    let (sev_tx, mut sev_rx) = mpsc::unbounded_channel();
+    let sender = tokio::spawn(async move {
+        let info = EndpointInfo::new_drift("Drift PC", DeviceType::Laptop).encode();
+        let mut conn = drift_net::send::connect(a, &tx_local, &info, &drift_net::send::default_offer()).await.expect("connect");
+        conn.peer_drift = true;
+        drift_net::send::run(conn, &tx_local, vec![f], p2, Arc::new(Health::default()), None, sev_tx, None).await
+    });
+    let mut rx_used = None;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(20), rev_rx.recv()).await {
+        match ev {
+            ReceiveEvent::Request { decision, .. } => { let _ = decision.send(true); }
+            ReceiveEvent::Mode(m) => rx_used = Some(m),
+            _ => {}
+        }
+    }
+    receiver.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), sender).await.expect("sender hung").unwrap().unwrap();
+    let (mut tx_used, mut links) = (None, vec![]);
+    while let Ok(ev) = sev_rx.try_recv() {
+        match ev {
+            SendEvent::Mode(m) => tx_used = Some(m),
+            SendEvent::MediumChanged { medium, .. } => links.push(medium),
+            _ => {}
+        }
+    }
+    assert_eq!(std::fs::read(out.join("a.bin")).unwrap(), blob(6_000_000), "{tag}: arrived intact");
+    (tx_used, rx_used, links, touched.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// One after the other: they share the fixed ports a hosted link listens on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_sides_follow_the_safer_mode() {
+    use drift_net::mode::Mode::*;
+    for (tx, rx, want) in [(WifiOnly, Dual, WifiOnly), (Dual, WifiOnly, WifiOnly), (Dual, Direct, Direct), (Dual, Dual, Dual)] {
+        let (t, r, links, touched) = share_with_modes(tx, rx, &format!("{}-{}", tx.name(), rx.name())).await;
+        assert_eq!((t, r), (Some(want), Some(want)), "{tx:?} to {rx:?}");
+        if want == WifiOnly {
+            assert_eq!((touched, links.len()), (0, 0), "{tx:?} to {rx:?}: Wi-Fi Direct was used: {links:?}");
+        } else {
+            assert!(touched > 0 && !links.is_empty(), "{tx:?} to {rx:?}: no direct link");
+        }
+    }
 }

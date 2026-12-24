@@ -46,6 +46,12 @@ struct StartConfig {
     /// a Keystore key). Without it, the key lives in data_dir, protected by the OS (DPAPI).
     #[serde(default)]
     device_secret: Option<String>,
+    /// The app's version, for the log.
+    #[serde(default)]
+    version: Option<String>,
+    /// Connection mode (Settings): direct (default) | dual | wifi.
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 /// A link or some text to send: kind is url | text | address | phone.
@@ -58,7 +64,12 @@ struct TextItem {
 #[derive(Deserialize, Debug)]
 #[serde(tag = "c", rename_all = "snake_case")]
 enum Cmd {
-    Visibility { everyone: bool },
+    /// `trusted`: visible to trusted devices only (when not `everyone`).
+    Visibility {
+        everyone: bool,
+        #[serde(default)]
+        trusted: bool,
+    },
     Scan { on: bool },
     Send {
         device: String,
@@ -69,7 +80,12 @@ enum Cmd {
     Respond { share: u64, accept: bool },
     Cancel { share: u64 },
     /// New name and/or download folder; applies now (re-advertises if visible).
-    Settings { device_name: Option<String>, download_dir: Option<String> },
+    Settings {
+        device_name: Option<String>,
+        download_dir: Option<String>,
+        #[serde(default)]
+        mode: Option<String>,
+    },
     /// Trust the device on the other side of this share (it proved its Drift key in the session).
     Trust { share: u64 },
     /// Forget a trusted device (by key id).
@@ -180,6 +196,8 @@ pub unsafe extern "C" fn drift_stop(core: *mut Core) {
         if let Some(rt) = core.rt.take() {
             rt.shutdown_timeout(Duration::from_secs(2));
         }
+        #[cfg(windows)]
+        drift_platform_win::close_warm_links(); // after the shares, which leave theirs there
         let _ = core.out.send(None);
         if let Some(t) = core.emitter.take() {
             let _ = t.join();
@@ -192,6 +210,10 @@ pub unsafe extern "C" fn drift_stop(core: *mut Core) {
 fn init_log(dir: &std::path::Path) {
     // %AppData%\Drift (Roaming): the install lives in %LocalAppData%\Drift, data never goes there.
     let _ = std::fs::create_dir_all(dir);
+    // Keep the last few sessions: a problem is often reported after Drift was closed and reopened.
+    for (from, to) in [("core.2.log", "core.3.log"), ("core.1.log", "core.2.log"), ("core.log", "core.1.log")] {
+        let _ = std::fs::rename(dir.join(from), dir.join(to));
+    }
     if let Ok(f) = std::fs::File::create(dir.join("core.log")) {
         let filter = tracing_subscriber::EnvFilter::try_from_env("DRIFT_LOG").unwrap_or_else(|_| "info".into());
         let _ = tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_target(false).with_writer(Mutex::new(f)).try_init();
@@ -209,6 +231,8 @@ fn start(raw: &str, cb: Callback, user: isize) -> Option<Box<Core>> {
     };
     let dir = cfg.data_dir.as_ref().map(PathBuf::from).unwrap_or_else(trust::data_dir);
     init_log(&dir);
+    #[cfg(windows)]
+    drift_platform_win::keep_winrt();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("drift-core")
@@ -235,7 +259,8 @@ fn start(raw: &str, cb: Callback, user: isize) -> Option<Box<Core>> {
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
     let emit = Emit(out.clone());
     emit.send(json!({ "t": "ready", "name": cfg.device_name }));
-    tracing::info!(name = %cfg.device_name, dir = %cfg.download_dir, "core started");
+    tracing::info!(version = cfg.version.as_deref().unwrap_or("?"), mode = cfg.mode.as_deref().unwrap_or("direct"), name = %cfg.device_name, dir = %cfg.download_dir, "core started");
+    drift_net::mode::set(cfg.mode.as_deref().and_then(drift_net::mode::Mode::from_name).unwrap_or_default());
     let device_key = match &cfg.device_secret {
         Some(h) => trust::unhex(h).and_then(|s| drift_core::trust::DeviceKey::from_secret(&s)),
         None => trust::device_key(&dir),
@@ -247,6 +272,7 @@ fn start(raw: &str, cb: Callback, user: isize) -> Option<Box<Core>> {
         download_dir: PathBuf::from(cfg.download_dir),
         ladder: drift_app::Config::default_ladder(),
         device_key,
+        trusted_only: false,
     };
     #[cfg(target_os = "android")]
     android::install_bt_connector(emit.clone());
@@ -278,6 +304,8 @@ struct Shared {
     health: Arc<drift_net::Health>,
     /// Our own endpoint id while visible: scanning must not list this PC itself.
     own_id: Arc<Mutex<Option<String>>>,
+    /// Visible to trusted devices only: turn everyone else away without asking.
+    trusted_only: Arc<std::sync::atomic::AtomicBool>,
     /// Trusted Drift devices, and the device key each share's peer proved (for "Always accept").
     trust: Arc<Mutex<trust::Store>>,
     peer_keys: Arc<Mutex<HashMap<u64, (String, drift_core::trust::PeerKey, Option<[u8; 6]>)>>>,
@@ -306,6 +334,7 @@ async fn run(mut cfg: drift_app::Config, mut cmds: mpsc::UnboundedReceiver<Cmd>,
         devices: Arc::default(),
         health: Arc::new(drift_net::Health::default()),
         own_id: Arc::default(),
+        trusted_only: Arc::default(),
         trust: Arc::new(Mutex::new(store)),
         peer_keys: Arc::default(),
     };
@@ -336,7 +365,15 @@ async fn run(mut cfg: drift_app::Config, mut cmds: mpsc::UnboundedReceiver<Cmd>,
             }
         };
         match c {
-            Cmd::Visibility { everyone: true } if service.is_none() => match drift_app::Service::start(cfg.clone()).await {
+            // already so
+            Cmd::Visibility { everyone, trusted } if (everyone || trusted) && service.is_some() && cfg.trusted_only == !everyone => {}
+            Cmd::Visibility { everyone, trusted } if everyone || trusted => match {
+                service = None; // running shares carry on
+                cfg.trusted_only = !everyone;
+                sh.trusted_only.store(!everyone, Ordering::Relaxed);
+                tracing::info!(trusted_only = !everyone, "becoming visible");
+                drift_app::Service::start(cfg.clone()).await
+            } {
                 Ok((s, rx)) => {
                     tokio::spawn(forward_service(rx, sh.clone()));
                     service = Some(s);
@@ -346,8 +383,7 @@ async fn run(mut cfg: drift_app::Config, mut cmds: mpsc::UnboundedReceiver<Cmd>,
                     sh.emit.send(json!({ "t": "warning", "text": "Phones can't find this PC right now", "detail": "Check that Bluetooth and Wi-Fi are on." }));
                 }
             },
-            Cmd::Visibility { everyone: true } => {}
-            Cmd::Visibility { everyone: false } => {
+            Cmd::Visibility { .. } => {
                 if service.take().is_some() {
                     tracing::info!("hidden: stopped advertising");
                 }
@@ -382,7 +418,11 @@ async fn run(mut cfg: drift_app::Config, mut cmds: mpsc::UnboundedReceiver<Cmd>,
                     }
                 }
             }
-            Cmd::Settings { device_name, download_dir } => {
+            Cmd::Settings { device_name, download_dir, mode } => {
+                if let Some(m) = mode.as_deref().and_then(drift_net::mode::Mode::from_name) {
+                    tracing::info!(mode = m.name(), "connection mode picked");
+                    drift_net::mode::set(m); // from the next share on
+                }
                 let mut changed = false;
                 if let Some(n) = device_name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty() && *n != cfg.device_name) {
                     cfg.device_name = n;
@@ -469,14 +509,14 @@ fn short_warning(w: &str) -> Option<(String, String)> {
         return None;
     } else if w.contains("Quick Share is running") {
         ("Quit Google Quick Share", "Phones may reach it instead of Drift.")
+    } else if w.starts_with("mDNS") {
+        ("Wi-Fi discovery is off", "Phones will find Drift over Bluetooth.")
     } else if w.contains("DNS") {
         ("Your VPN lost DNS", "Websites may not load. Reconnecting the VPN fixes it.")
     } else if w.contains("firewall") {
         ("The firewall blocked the fast link", "Transfers will use your Wi-Fi instead.")
     } else if w.starts_with("Bluetooth") {
         ("Bluetooth is off or busy", "Turn it on so phones can reach Drift.")
-    } else if w.starts_with("mDNS") {
-        ("Wi-Fi discovery is off", "Phones will find Drift over Bluetooth.")
     } else if w.contains("route") {
         ("A leftover network route needs a reset", "")
     } else {
@@ -578,12 +618,18 @@ async fn forward_service(mut rx: mpsc::UnboundedReceiver<ServiceEvent>, sh: Shar
                     let auto = peer_key.as_ref().map(|k| sh.trust.lock().unwrap().auto_accepts(k)).unwrap_or(false);
                     let trusted = peer_key.as_ref().is_some_and(|k| sh.trust.lock().unwrap().find(k).is_some());
                     tracing::info!(id, %peer, files = files.len(), texts = texts.len(), drift, trusted, auto, "incoming");
+                    if sh.trusted_only.load(Ordering::Relaxed) && !trusted {
+                        tracing::info!(id, "visible to trusted devices only: turned away");
+                        sh.done.lock().unwrap().insert(id); // the UI never hears of it
+                        let _ = decision.send(false);
+                        continue;
+                    }
                     // remember how to reach it: a phone can't advertise its own Bluetooth address
                     if let (Some(k), true, Some(Some(mac))) = (peer_key.as_ref(), trusted, bt_addrs.get(&id)) {
                         sh.trust.lock().unwrap().seen_at(k, *mac);
                     }
                     if let Some(k) = peer_key { sh.peer_keys.lock().unwrap().insert(id, (peer.clone(), k, bt_addrs.get(&id).copied().flatten())); }
-                    let files: Vec<Value> = files.iter().map(|f| json!({ "name": f.name, "size": f.size.max(0) })).collect();
+                    let files: Vec<Value> = files.iter().map(|f| json!({ "name": f.name, "size": f.size.max(0), "folder": f.parent })).collect();
                     // Android starts its foreground service before taking a trusted share.
                     let auto_decision = if auto && !cfg!(target_os = "android") {
                         Some(decision)
@@ -627,9 +673,10 @@ async fn forward_service(mut rx: mpsc::UnboundedReceiver<ServiceEvent>, sh: Shar
                 ReceiveEvent::Text { item, content } => {
                     sh.emit.send(json!({ "t": "text", "share": id, "text": content, "text_kind": text_kind(item.kind) }))
                 }
-                ReceiveEvent::FileSaved { path, bytes } => {
-                    sh.emit.send(json!({ "t": "saved", "share": id, "path": path.display().to_string(), "done": bytes }));
+                ReceiveEvent::FileSaved { path, bytes, index } => {
+                    sh.emit.send(json!({ "t": "saved", "share": id, "path": path.display().to_string(), "done": bytes, "index": index }));
                 }
+                ReceiveEvent::Mode(m) => sh.emit.send(json!({ "t": "mode", "share": id, "mode": m.name() })),
                 ReceiveEvent::Completed => sh.finish(id, "completed", None),
                 ReceiveEvent::Declined => sh.finish(id, "declined", None),
                 ReceiveEvent::Cancelled => sh.finish(id, "cancelled", None),
@@ -684,13 +731,11 @@ async fn forward_nearby(mut rx: mpsc::UnboundedReceiver<NearbyEvent>, sh: Shared
 fn send(sh: &Shared, our_name: &str, device_key: Option<Arc<drift_core::trust::DeviceKey>>, device: String, paths: Vec<String>, texts: Vec<TextItem>) {
     let id = NEXT_SEND.fetch_add(1, Ordering::Relaxed);
     let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let files: Vec<Value> = paths
-        .iter()
-        .map(|p| {
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            json!({ "name": name, "size": std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) })
-        })
-        .collect();
+    // folders become the files in them; a big one takes a moment to list
+    let items = tokio::task::block_in_place(|| drift_net::send::expand(&paths));
+    let unreadable = items.as_ref().err().map(|e| e.to_string());
+    let items = items.unwrap_or_default();
+    let files: Vec<Value> = items.iter().map(|i| json!({ "name": i.name(), "size": i.size, "folder": i.parent })).collect();
     use drift_core::proto::sharing::text_metadata::Type as K;
     let texts: Vec<drift_core::send::OutgoingText> = texts
         .iter()
@@ -704,11 +749,18 @@ fn send(sh: &Shared, our_name: &str, device_key: Option<Arc<drift_core::trust::D
     let name = dev.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| "Phone".into());
     // The share exists from now on (connecting: no code yet).
     sh.emit.send(json!({ "t": "waiting", "share": id, "files": files, "direction": "outgoing", "name": name }));
+    if let Some(e) = unreadable {
+        tracing::warn!(id, "can't read what to send: {e}");
+        return sh.finish(id, "failed", Some("Couldn't read the files".into()));
+    }
+    if items.is_empty() && texts.is_empty() && !paths.is_empty() {
+        return sh.finish(id, "failed", Some("There are no files in that folder".into()));
+    }
     let Some(dev) = dev else {
         sh.finish(id, "failed", Some(format!("{name} isn't nearby any more")));
         return;
     };
-    tracing::info!(id, to = %dev.name, routes = ?dev.routes, files = paths.len(), "send");
+    tracing::info!(id, to = %dev.name, routes = ?dev.routes, files = items.len(), "send");
 
     let sh2 = sh.clone();
     let our_name = our_name.to_string();
@@ -728,10 +780,12 @@ fn send(sh: &Shared, our_name: &str, device_key: Option<Arc<drift_core::trust::D
             let local = drift_app::local_identity_with(drift_core::endpoint::random_endpoint_id(), device_key.clone());
             let health = sh.health.clone();
             let target = dev.clone();
-            let (paths, texts, our_name, allow) = (paths.clone(), texts.clone(), our_name.clone(), allowed.clone());
-            let fut = async move { nearby::send_items(&target, paths, texts, local, &our_name, drift_app::platform(), health, allow, pin_tx, ev_tx, Some(cancel)).await };
+            let (items, texts, our_name, allow) = (items.clone(), texts.clone(), our_name.clone(), allowed.clone());
+            let fut = async move { nearby::send_items(&target, items, texts, local, &our_name, drift_app::platform(), health, allow, pin_tx, ev_tx, Some(cancel)).await };
             tokio::pin!(fut);
             let mut boot = "bluetooth";
+            // the Bluetooth address that worked: how to find a trusted PC that advertises no name
+            let boot_mac: std::sync::Mutex<Option<[u8; 6]>> = std::sync::Mutex::new(None);
             let mut throttle = Throttle::default();
             let mut pin_open = true;
             let mut connected = false;
@@ -740,7 +794,21 @@ fn send(sh: &Shared, our_name: &str, device_key: Option<Arc<drift_core::trust::D
             // the link we're on now: an upgrade can land before the receiver accepts (24 ms on a hotspot)
             let link: std::sync::Mutex<Option<(&'static str, u64)>> = std::sync::Mutex::new(None);
             let mut handle = |ev: SendEvent, boot: &str, throttle: &mut Throttle| match ev {
-                SendEvent::PeerKey(k) => { sh.peer_keys.lock().unwrap().insert(id, (dev.name.clone(), k, None)); }
+                SendEvent::PeerKey(k) => {
+                    let mac = *boot_mac.lock().unwrap();
+                    if let Some(mac) = mac {
+                        sh.trust.lock().unwrap().seen_at(&k, mac);
+                    }
+                    sh.peer_keys.lock().unwrap().insert(id, (dev.name.clone(), k, mac));
+                }
+                SendEvent::Mode(m) => sh.emit.send(json!({ "t": "mode", "share": id, "mode": m.name() })),
+                SendEvent::BothLinks(on) => {
+                    let name = if on { "dual" } else { link.lock().unwrap().map(|(n, _)| n).unwrap_or(boot) };
+                    sh.emit.send(json!({ "t": "medium", "share": id, "medium": name }));
+                }
+                SendEvent::Queued => sh.emit.send(json!({ "t": "waiting", "share": id, "direction": "outgoing", "name": dev.name, "queued": true })),
+                SendEvent::FileSent { index } => sh.emit.send(json!({ "t": "file", "share": id, "index": index, "state": "sent" })),
+                SendEvent::FileSaved { index } => sh.emit.send(json!({ "t": "file", "share": id, "index": index, "state": "saved" })),
                 SendEvent::WaitingForAccept => {}
                 SendEvent::Accepted => {
                     sh.emit.send(json!({ "t": "accepted", "share": id, "direction": "outgoing" }));
@@ -776,6 +844,9 @@ fn send(sh: &Shared, our_name: &str, device_key: Option<Arc<drift_core::trust::D
                         pin_open = false;
                         if let Ok((pin, route)) = p {
                             connected = true;
+                            if let Route::Bluetooth { mac } | Route::DriftBluetooth { mac } = &route {
+                                *boot_mac.lock().unwrap() = Some(*mac);
+                            }
                             boot = if matches!(route, Route::Lan { .. }) { "lan" } else { "bluetooth" };
                             sh.emit.send(json!({ "t": "waiting", "share": id, "pin": pin, "direction": "outgoing", "name": dev.name }));
                         }
@@ -807,6 +878,8 @@ fn send(sh: &Shared, our_name: &str, device_key: Option<Arc<drift_core::trust::D
                     tracing::warn!(id, "send failed: {e:#}");
                     let why = if connected {
                         format!("Lost the link to {}", dev.name)
+                    } else if format!("{e:#}").contains(nearby::BT_REFUSED) {
+                        format!("{} didn't take the Bluetooth connection. Check Bluetooth is on on both devices, then try again.", dev.name)
                     } else if format!("{e:#}").contains("Bluetooth connect failed") && dev.routes.iter().all(|r| !matches!(r, Route::Lan { .. })) {
                         // F8: a PC's Bluetooth can stop taking connections after Wi-Fi Direct sessions while
                         // still advertising; only a radio restart on the PC fixes it, so say where that is
@@ -950,11 +1023,11 @@ mod trust {
         }
 
         /// A trusted device's advert (Drift tag + presence hint): its name and Bluetooth address.
-        pub fn resolve(&self, info: &drift_core::endpoint::EndpointInfo) -> Option<(String, [u8; 6])> {
+        pub fn resolve(&self, info: &drift_core::endpoint::EndpointInfo) -> Option<(String, Option<[u8; 6]>)> {
             let (salt, hint) = info.drift_hint()?;
             self.devices.iter().find_map(|d| {
                 let public = unhex(&d.public)?;
-                let mac: [u8; 6] = unhex(d.mac.as_ref()?)?.try_into().ok()?;
+                let mac = d.mac.as_ref().and_then(|m| unhex(m)?.try_into().ok());
                 (drift_core::trust::presence_hint(&public, salt) == hint).then(|| (d.name.clone(), mac))
             })
         }
@@ -985,7 +1058,7 @@ mod tests {
         store.add("Asha's phone", &peer, Some([0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC]));
         let salt = [9, 4];
         let info = EndpointInfo::new_drift("x", DeviceType::Phone).with_hint(salt, presence_hint(&phone.public(), salt));
-        assert_eq!(store.resolve(&info), Some(("Asha's phone".into(), [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC])));
+        assert_eq!(store.resolve(&info), Some(("Asha's phone".into(), Some([0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC]))));
         let stranger = DeviceKey::generate();
         let other = EndpointInfo::new_drift("x", DeviceType::Phone).with_hint(salt, presence_hint(&stranger.public(), salt));
         assert_eq!(store.resolve(&other), None);
@@ -997,12 +1070,12 @@ mod tests {
 
     #[test]
     fn commands_parse() {
-        assert!(matches!(serde_json::from_str::<Cmd>(r#"{"c":"visibility","everyone":true}"#).unwrap(), Cmd::Visibility { everyone: true }));
+        assert!(matches!(serde_json::from_str::<Cmd>(r#"{"c":"visibility","everyone":true}"#).unwrap(), Cmd::Visibility { everyone: true, trusted: false }));
         assert!(matches!(serde_json::from_str::<Cmd>(r#"{"c":"respond","share":7,"accept":false}"#).unwrap(), Cmd::Respond { share: 7, accept: false }));
         let Cmd::Send { device, paths, .. } = serde_json::from_str(r#"{"c":"send","device":"ABCD","paths":["C:\\a.txt"]}"#).unwrap() else { panic!() };
         assert_eq!((device.as_str(), paths.len()), ("ABCD", 1));
         assert!(serde_json::from_str::<Cmd>(r#"{"c":"nope"}"#).is_err());
-        let Cmd::Settings { device_name, download_dir } = serde_json::from_str(r#"{"c":"settings","device_name":"Desk"}"#).unwrap() else { panic!() };
+        let Cmd::Settings { device_name, download_dir, .. } = serde_json::from_str(r#"{"c":"settings","device_name":"Desk"}"#).unwrap() else { panic!() };
         assert_eq!((device_name.as_deref(), download_dir), (Some("Desk"), None));
     }
 
@@ -1019,6 +1092,7 @@ mod tests {
         assert_eq!(short_warning("removed 1 stale Wi-Fi Direct route(s)"), None);
         let long = "Google's Quick Share is running. It uses the same Bluetooth service, so phones may not find Drift. Quit it from the tray.";
         assert_eq!(short_warning(long).unwrap().0, "Quit Google Quick Share");
+        assert_eq!(short_warning("mDNS unavailable: x").unwrap().0, "Wi-Fi discovery is off", "not the VPN's DNS");
         assert!(short_warning("TCP accept: some very long operating system error text that goes on and on").unwrap().0.len() <= 44);
     }
 

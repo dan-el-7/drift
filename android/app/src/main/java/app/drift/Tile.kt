@@ -32,7 +32,7 @@ class DriftTile : TileService() {
             android.widget.Toast.makeText(this, "Drift: hidden", android.widget.Toast.LENGTH_SHORT).show()
         } else {
             if (!VisibleService.enableTile(this)) { update(); return }
-            Drift.show(Visibility.TenMinutes)
+            Drift.show(Visibility.TenMinutes, remember = false)
             android.widget.Toast.makeText(this, "Drift: visible to nearby devices for 10 minutes", android.widget.Toast.LENGTH_SHORT).show()
         }
         // the service starts a moment later: show what was just asked for, not what's running yet

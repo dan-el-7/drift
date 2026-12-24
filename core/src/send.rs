@@ -19,11 +19,18 @@ pub struct OutgoingFile {
     pub name: String,
     pub size: i64,
     pub mime_type: String,
+    /// The folder it's in, for a file sent as part of a folder ("Trip/Day 1").
+    pub parent: Option<String>,
 }
 
 impl OutgoingFile {
     pub fn new(name: &str, size: i64, mime_type: &str) -> Self {
-        Self { payload_id: random_id(), name: name.to_owned(), size, mime_type: mime_type.to_owned() }
+        Self { payload_id: random_id(), name: name.to_owned(), size, mime_type: mime_type.to_owned(), parent: None }
+    }
+
+    pub fn in_folder(mut self, parent: Option<String>) -> Self {
+        self.parent = parent;
+        self
     }
 }
 
@@ -77,9 +84,14 @@ pub enum Action {
     /// All files were sent and the phone hung up: success.
     Completed,
     Disconnect,
+    /// A Drift receiver confirmed it saved this file.
+    Saved { payload_id: i64 },
+    /// About Dual mode's second link.
+    Dual(sh::DualFrame),
 }
 
 pub struct SendSession {
+    drift: crate::drift::Peer,
     trust: Option<(std::sync::Arc<crate::trust::DeviceKey>, [u8; 32], bool)>,
     peer_key: Option<crate::trust::PeerKey>,
     state: State,
@@ -99,12 +111,21 @@ impl SendSession {
     }
 
     pub fn with_texts(files: Vec<OutgoingFile>, texts: Vec<OutgoingText>) -> Self {
-        Self { trust: None, peer_key: None, state: State::Handshaking, files, texts, bytes: BytesAssembler::default(), sent_pke: false }
+        Self { drift: Default::default(), trust: None, peer_key: None, state: State::Handshaking, files, texts, bytes: BytesAssembler::default(), sent_pke: false }
     }
 
     /// Drift trust for this connection: our key, the auth string, whether the receiver is Drift.
     pub fn set_trust(&mut self, key: std::sync::Arc<crate::trust::DeviceKey>, auth: [u8; 32], peer_drift: bool) {
         self.trust = Some((key, auth, peer_drift));
+    }
+
+    /// The receiver is Drift: say hello, with the connection mode picked here.
+    pub fn set_drift(&mut self, mode: crate::drift::Mode) {
+        self.drift = crate::drift::Peer::new(mode);
+    }
+
+    pub fn drift(&self) -> &crate::drift::Peer {
+        &self.drift
     }
 
     /// The receiver's device key, if it proved one in this session.
@@ -127,11 +148,13 @@ impl SendSession {
             Some((key, auth, true)) => key.frame(auth, crate::trust::ROLE_SENDER),
             _ => crate::sharing::random_paired_key_frame(),
         };
-        sharing(sh::V1Frame {
+        let mut out = self.drift.hello().map(sharing).unwrap_or_default();
+        out.extend(sharing(sh::V1Frame {
             r#type: Some(sh::v1_frame::FrameType::PairedKeyEncryption as i32),
             paired_key_encryption: Some(frame),
             ..Default::default()
-        })
+        }));
+        out
     }
 
     /// The caller finished streaming every file.
@@ -186,6 +209,11 @@ impl SendSession {
     fn on_sharing(&mut self, data: &[u8]) -> Vec<Action> {
         let Ok(frame) = sh::Frame::decode(data) else { return vec![] };
         let v = frame.v1.unwrap_or_default();
+        if let Some(d) = &v.drift {
+            self.drift.on_frame(d);
+            let saved = d.saved_payload_id.map(|payload_id| Action::Saved { payload_id });
+            return saved.into_iter().chain(d.dual.clone().map(Action::Dual)).collect();
+        }
         use sh::v1_frame::FrameType as T;
         match T::try_from(v.r#type.unwrap_or(0)).unwrap_or(T::UnknownFrameType) {
             T::PairedKeyEncryption if self.state == State::Handshaking => {
@@ -217,6 +245,7 @@ impl SendSession {
                                 payload_id: Some(f.payload_id),
                                 size: Some(f.size),
                                 mime_type: Some(f.mime_type.clone()),
+                                parent_folder: f.parent.clone(),
                                 id: Some(random_id()),
                                 ..Default::default()
                             })

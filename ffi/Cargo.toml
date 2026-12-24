@@ -26,3 +26,7 @@ windows = { version = "0.62", features = ["Win32_System_WinRT"] }
 [target."cfg(target_os = \"android\")".dependencies]
 jni = "0.21.1"
 rand = "0.8"
+
+[features]
+# test-only switches (DRIFT_NO_MDNS)
+diag = ["drift-app/diag"]

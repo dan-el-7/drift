@@ -42,6 +42,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.input.pointer.pointerInput
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -208,11 +212,12 @@ fun DriftUi() {
     val dark = isSystemInDarkTheme()
     val base = if (dark) DarkPal else LightPal
     var settings by remember { mutableStateOf(false) }
+    var activity by remember { mutableStateOf(false) }
     var trustedOpen by remember { mutableStateOf(false) }
     val r = route()
     // back from picking a device cancels it; back from a transfer hides it (it keeps going);
     // back from a finished transfer dismisses it
-    val panelPeek = rememberBackPeek(!settings && (r == Route.Pick || r is Route.Done || r is Route.Xfer)) {
+    val panelPeek = rememberBackPeek(!settings && !activity && (r == Route.Pick || r is Route.Done || r is Route.Xfer)) {
         when (r) {
             Route.Pick -> { Drift.outbox = null; Drift.scan(false) }
             is Route.Xfer -> hidden += r.t.share
@@ -253,6 +258,7 @@ fun DriftUi() {
                     }
                     Spacer(Modifier.weight(1f))
                     StatusLine(r)
+                    Box(Modifier.clip(RoundedCornerShape(50)).clickable(onClickLabel = "Activity") { activity = true }.padding(horizontal = 8.dp, vertical = 10.dp)) { PulseIcon(p.g1) }
                     T(if (settings) "Close" else "Settings", 13.sp, p.g1, modifier = Modifier.clip(RoundedCornerShape(50)).clickable { settings = !settings }.padding(8.dp))
                 }
                 Spacer(Modifier.fillMaxWidth().weight(1f).onGloballyPositioned { c ->
@@ -270,6 +276,11 @@ fun DriftUi() {
             val sheetPeek = rememberBackPeek(settings && !trustedOpen) { settings = false }
             AnimatedVisibility(settings, enter = fadeIn(tween(250)) + slideInVertically(settle()) { 60 }, exit = fadeOut(tween(200))) {
                 Box(Modifier.backPeek(sheetPeek)) { SettingsSheet({ settings = false }) { trustedOpen = it } }
+            }
+            var openShare by remember { mutableStateOf<PastShare?>(null) }
+            val activityPeek = rememberBackPeek(activity && openShare == null) { activity = false }
+            AnimatedVisibility(activity, enter = fadeIn(tween(250)) + slideInVertically(settle()) { 60 }, exit = fadeOut(tween(200))) {
+                Box(Modifier.backPeek(activityPeek)) { ActivitySheet({ activity = false }, openShare) { openShare = it } }
             }
             NoticeCard()
         }
@@ -389,11 +400,15 @@ private fun Home() {
     }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Drift.visibility) { while (true) { now = System.currentTimeMillis(); delay(1000) } }
+    val folder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+        if (tree != null) { Drift.outbox = Outbox(emptyList(), null, listOf(tree)); Drift.scan(true) }
+    }
     Running()
     T(Drift.name, 28.sp, weight = 600, tracking = (-0.03).em, maxLines = 1)
     val line = when (Drift.visibility) {
         Visibility.Hidden -> "Hidden"
         Visibility.Always -> "Visible to everyone nearby"
+        Visibility.Trusted -> "Visible to trusted devices only"
         Visibility.TenMinutes -> {
             val left = ((Drift.visibleUntil - now) / 1000).coerceAtLeast(0)
             "Visible to everyone · %d:%02d".format(left / 60, left % 60)
@@ -402,10 +417,131 @@ private fun Home() {
     T(line, 13.sp, p.g1, mono = Drift.visibility == Visibility.TenMinutes)
     Spacer(Modifier.height(14.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        val next = when (Drift.visibility) { Visibility.TenMinutes -> Visibility.Always; Visibility.Always -> Visibility.Hidden; Visibility.Hidden -> Visibility.TenMinutes }
-        Pill(when (Drift.visibility) { Visibility.TenMinutes -> "10 min"; Visibility.Always -> "Always"; Visibility.Hidden -> "Hidden" }) { Drift.show(next) }
-        Pill("Send", primary = true) { picker.launch(arrayOf("*/*")) }
+        val next = when (Drift.visibility) { Visibility.TenMinutes -> Visibility.Always; Visibility.Always -> Visibility.Trusted; Visibility.Trusted -> Visibility.Hidden; Visibility.Hidden -> Visibility.TenMinutes }
+        Pill(when (Drift.visibility) { Visibility.TenMinutes -> "10 min"; Visibility.Always -> "Always"; Visibility.Trusted -> "Trusted"; Visibility.Hidden -> "Hidden" }) { Drift.show(next) }
+        SendPill({ picker.launch(arrayOf("*/*")) }, { folder.launch(null) })
     }
+}
+
+/**
+ * Send opens the file picker at once. Its arrow (or a swipe right) offers Files and Folder, the ink way:
+ * a drop buds off the end of the pill, stretches, snaps free and swells into Folder. × or a swipe left
+ * runs it backwards: Folder draws in to a drop and the pill swallows it. One value drives it all, 0 (one
+ * pill) to 1 (two), and a finger moves that value directly.
+ */
+@Composable
+private fun SendPill(files: () -> Unit, folder: () -> Unit) {
+    val p = LocalPal.current
+    val anim = remember { Animatable(0f) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var open by remember { mutableStateOf(false) }
+    fun go(o: Boolean) {
+        open = o
+        scope.launch { anim.animateTo(if (o) 1f else 0f, if (o) spring(0.66f, stiff(760)) else spring(0.95f, stiff(620))) }
+    }
+    androidx.activity.compose.BackHandler(open) { go(false) }
+
+    val style = TextStyle(fontSize = 14.sp, fontFamily = Geist, fontWeight = FontWeight(500))
+    val measurer = androidx.compose.ui.text.rememberTextMeasurer()
+    val density = LocalDensity.current
+    // in dp from here on, as plain floats
+    val (sendW, filesW, folderW) = remember(density) {
+        listOf("Send", "Files", "Folder").map { measurer.measure(it, style).size.width / density.density }
+    }
+    val k = anim.value
+    val s = k.coerceIn(0f, 1f)
+    fun phase(from: Float, to: Float) = ((s - from) / (to - from)).coerceIn(0f, 1f).let { it * it * (3 - 2 * it) }
+    fun mix(a: Float, b: Float, t: Float) = a + (b - a) * t
+    val h = 40f
+    val whole = sendW + 64f          // the single pill
+    val left = filesW + 36f          // Files on its own
+    val right = folderW + 36f        // Folder on its own
+    val away = phase(0.05f, 0.62f)   // the drop leaves the pill
+    val swell = phase(0.5f, 1f)      // and becomes a button
+    val leftEnd = mix(whole, left, phase(0f, 0.55f))
+    val half = mix(12.5f, right / 2, swell) + (k - 1f).coerceAtLeast(0f) * 26f // the spring's overshoot, as a bulge
+    val tall = mix(12.5f, h / 2, swell)
+    val dropX = mix(mix(whole - 20f, left + 34f, away), left + 8f + right / 2, swell)
+    val sendA = 1f - phase(0f, 0.3f)
+    val filesA = phase(0.35f, 0.7f)
+    val folderA = phase(0.74f, 1f)
+    val total = maxOf(leftEnd, dropX + half)
+    val travel = with(density) { 96.dp.toPx() }
+
+    // Ink's recipe (blur, then keep what's over half) joins the drop to the pill. It fades to nothing at
+    // both ends, where the edges are the plain shapes'.
+    val goo = (minOf(s, 1f - s) * 7f).coerceIn(0f, 1f)
+    // (the contrast fades with the blur: at full strength it would leave a jagged edge)
+    val ink = remember(p.fg, goo) {
+        val c = p.fg; val t = 1f + 11f * goo
+        android.graphics.RenderEffect.createColorFilterEffect(android.graphics.ColorMatrixColorFilter(floatArrayOf(
+            0f, 0f, 0f, 0f, c.red * 255, 0f, 0f, 0f, 0f, c.green * 255, 0f, 0f, 0f, 0f, c.blue * 255, 0f, 0f, 0f, t, -(t - 1) / 2 * 255,
+        )))
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            Modifier.size(total.dp, h.dp).pointerInput(Unit) {
+                detectHorizontalDragGestures(
+                    onDragEnd = { go(if (open) anim.value > 0.75f else anim.value > 0.25f) },
+                    onDragCancel = { go(open) },
+                ) { change, dx -> change.consume(); scope.launch { anim.snapTo((anim.value + dx / travel).coerceIn(0f, 1f)) } }
+            },
+        ) {
+            Canvas(Modifier.fillMaxSize().graphicsLayer {
+                clip = false
+                renderEffect = if (goo < 0.02f) null else {
+                    val r = 4.6f * 1.58f * density.density * goo
+                    android.graphics.RenderEffect.createChainEffect(ink, android.graphics.RenderEffect.createBlurEffect(r, r, android.graphics.Shader.TileMode.DECAL)).asComposeRenderEffect()
+                }
+            }) {
+                fun pill(x0: Float, x1: Float, hh: Float) = drawRoundRect(
+                    p.fg, Offset(x0.dp.toPx(), (h / 2 - hh).dp.toPx()), androidx.compose.ui.geometry.Size((x1 - x0).dp.toPx(), (hh * 2).dp.toPx()),
+                    androidx.compose.ui.geometry.CornerRadius(hh.dp.toPx()),
+                )
+                pill(0f, leftEnd, h / 2)
+                if (s > 0f) pill(dropX - half, dropX + half, tall)
+            }
+            fun Modifier.at(x: Float) = offset { androidx.compose.ui.unit.IntOffset(x.dp.roundToPx(), 0) }
+            // Send and Files share a left edge, so one turns into the other in place
+            if (sendA > 0f) Box(Modifier.at(18f).height(h.dp).graphicsLayer { alpha = sendA }, contentAlignment = Alignment.Center) { T("Send", 14.sp, p.bg, 500, maxLines = 1) }
+            if (filesA > 0f) Box(Modifier.at(18f).height(h.dp).graphicsLayer { alpha = filesA }, contentAlignment = Alignment.Center) { T("Files", 14.sp, p.bg, 500, maxLines = 1) }
+            if (folderA > 0f) Box(Modifier.at(dropX - folderW / 2).height(h.dp).graphicsLayer { alpha = folderA }, contentAlignment = Alignment.Center) { T("Folder", 14.sp, p.bg, 500, maxLines = 1, modifier = Modifier.width((folderW + 1).dp)) }
+            if (sendA > 0f) Canvas(Modifier.fillMaxSize().graphicsLayer { alpha = sendA }) {
+                val x = (whole - 34f).dp.toPx(); val y = size.height / 2
+                drawLine(p.bg.copy(alpha = 0.25f), Offset(x, y - 8.dp.toPx()), Offset(x, y + 8.dp.toPx()), 1.dp.toPx())
+                val c = (whole - 18.5f).dp.toPx(); val w = 4.dp.toPx(); val d = 2.2.dp.toPx(); val t = 1.6.dp.toPx()
+                drawLine(p.bg, Offset(c - w, y - d), Offset(c, y + d), t, StrokeCap.Round)
+                drawLine(p.bg, Offset(c, y + d), Offset(c + w, y - d), t, StrokeCap.Round)
+            }
+            // what a tap hits
+            val quiet = remember { MutableInteractionSource() }
+            val split = if (open) left + 4f else whole - 36f
+            Box(Modifier.size(split.dp, h.dp).clickable(quiet, null, onClickLabel = "Send files") { go(false); files() })
+            Box(Modifier.at(split).size((total - split).coerceAtLeast(0f).dp, h.dp)
+                .clickable(quiet, null, onClickLabel = if (open) "Send a folder" else "Choose files or a folder") { if (open) { go(false); folder() } else go(true) })
+        }
+        val xA = phase(0.85f, 1f)
+        if (xA > 0f) Box(
+            Modifier.graphicsLayer { alpha = xA; scaleX = 0.5f + 0.5f * xA; scaleY = scaleX }
+                .clip(RoundedCornerShape(50)).clickable(onClickLabel = "Back to Send") { go(false) }.size(36.dp, h.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Canvas(Modifier.size(9.dp)) {
+                val w = 1.4.dp.toPx()
+                drawLine(p.g1, Offset.Zero, Offset(size.width, size.height), w, StrokeCap.Round)
+                drawLine(p.g1, Offset(size.width, 0f), Offset(0f, size.height), w, StrokeCap.Round)
+            }
+        }
+    }
+}
+
+/** The desktop's Activity icon: a pulse line. */
+@Composable
+private fun PulseIcon(c: Color) = Canvas(Modifier.size(width = 17.dp, height = 14.dp)) {
+    val pts = listOf(0f to 0.5f, 0.25f to 0.5f, 0.42f to 0.05f, 0.58f to 0.95f, 0.75f to 0.5f, 1f to 0.5f)
+    val path = androidx.compose.ui.graphics.Path()
+    pts.forEachIndexed { i, (x, y) -> if (i == 0) path.moveTo(x * size.width, y * size.height) else path.lineTo(x * size.width, y * size.height) }
+    drawPath(path, c, style = Stroke(1.4.dp.toPx(), cap = StrokeCap.Round, join = androidx.compose.ui.graphics.StrokeJoin.Round))
 }
 
 /** Hidden transfers that are still going, as chips (the desktop's dock); tap one to open it. */
@@ -430,6 +566,11 @@ private fun Pick() {
     // as on the desktop: the devices are drops on the stage, named under each one; tap one to send
     T("Send ${Drift.outboxTitle()}", 22.sp, weight = 600, tracking = (-0.02).em, maxLines = 1)
     T(if (Drift.devices.isEmpty()) "Looking for nearby devices…" else "Choose a device", 13.sp, p.g1)
+    // A PC's Bluetooth can stop sending while Windows, and so Drift there, still thinks it's on the air.
+    // Only this side can notice.
+    var long by remember { mutableStateOf(false) }
+    LaunchedEffect(Drift.devices.isEmpty()) { long = false; if (Drift.devices.isEmpty()) { delay(12_000); long = true } }
+    if (long) T("PC not showing up? On it, open Drift Settings and press Restart Bluetooth.", 13.sp, p.g1)
     // more files while choosing a device: they join the ones already chosen
     val more = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         val box = Drift.outbox
@@ -487,9 +628,12 @@ private fun Request(t: Transfer) {
 private fun Xfer(t: Transfer) {
     val p = LocalPal.current
     if (t.state == TState.Waiting) {
-        T("Waiting for ${t.peer}", 13.sp, p.g1, maxLines = 1)
+        T(if (t.queued) "Next to ${t.peer}" else "Waiting for ${t.peer}", 13.sp, p.g1, maxLines = 1)
         t.pin?.let { Code(it) }
-        T("to accept ${t.phrase}", 17.sp, weight = 500, maxLines = 2)
+        if (t.queued) {
+            T(t.title, 17.sp, weight = 500, maxLines = 2)
+            T("Starts once your other send to it is on its way.", 13.sp, p.g1)
+        } else T("to accept ${t.phrase}", 17.sp, weight = 500, maxLines = 2)
     } else {
         T(t.title, 22.sp, weight = 600, tracking = (-0.02).em, maxLines = 1)
         // MainWindow.XferLine: "266 MB of 485 MB · 54%"
@@ -520,11 +664,15 @@ private fun Done(t: Transfer) {
     T((if (t.incoming) "From " else "To ") + t.peer, 13.sp, p.g1, maxLines = 1)
     T(head, 28.sp, weight = 600, tracking = (-0.03).em)
     T(if (t.state == TState.Done && t.incoming && t.files.isNotEmpty()) "${t.title} · ${Drift.saveLabel}" else t.text ?: t.title, 13.sp, p.g1, maxLines = 3)
+    if (t.state == TState.Failed || t.state == TState.Cancelled) {
+        if (t.files.size > 1) T(tally(t.files.size, t.files.indices.count { t.end(it) == FileEnd.Arrived }, t.files.indices.count { t.end(it) == FileEnd.Missing }), 13.sp, p.fg, weight = 500)
+        t.error?.let { T(it, 13.sp, p.g1, maxLines = 3) }
+    }
     Spacer(Modifier.height(14.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Pill("Done") { dismissed += t.share }
         // a send that failed: back to choosing a device, with the same files
-        val again = t.sent
+        val again = t.again()
         if (t.state == TState.Failed && !t.incoming && again != null)
             Pill("Try again", primary = true) { dismissed += t.share; Drift.outbox = again; Drift.scan(true) }
         if (t.state == TState.Done && t.incoming) {
@@ -589,15 +737,18 @@ private fun SettingsSheet(close: () -> Unit, onPage: (Boolean) -> Unit) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 T("Visible to", 13.sp, p.g1)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for ((label, v) in listOf("10 min" to Visibility.TenMinutes, "Always" to Visibility.Always, "Hidden" to Visibility.Hidden))
+                    for ((label, v) in listOf("10 min" to Visibility.TenMinutes, "Always" to Visibility.Always, "Trusted" to Visibility.Trusted, "Hidden" to Visibility.Hidden))
                         Pill(label, primary = Drift.visibility == v, modifier = Modifier.weight(1f), tight = true) { Drift.show(v) }
                 }
                 T(when (Drift.visibility) {
                     Visibility.TenMinutes -> "Everyone nearby, for 10 minutes."
                     Visibility.Always -> "Everyone nearby, while Drift is open."
+                    Visibility.Trusted -> if (Drift.trusted.isEmpty()) "Only trusted devices, and you have none yet: pick Always accept when one sends to you."
+                        else "Only your trusted devices. Phones on Quick Share can't see you."
                     Visibility.Hidden -> "Nobody. You can still send."
                 }, 12.sp, p.g1)
             }
+            ConnectionSetting()
             val pickFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
                 if (uri != null) runCatching { Drift.saveInto(uri) }
             }
@@ -635,6 +786,139 @@ private fun SettingsSheet(close: () -> Unit, onPage: (Boolean) -> Unit) {
                     Pill("Remove") { Drift.untrust(d.id) }
                 }
             }
+        }
+    }
+}
+
+/** The mode in use, which unfolds in place into the three; an ink drop slides to the one you pick. */
+@Composable
+private fun ConnectionSetting() {
+    val p = LocalPal.current
+    var open by remember { mutableStateOf(false) }
+    val turn by animateFloatAsState(if (open) 180f else 0f, settle(), label = "chevron")
+    val at by animateFloatAsState(Drift.mode.ordinal.toFloat(), drop(), label = "drop")
+    Column {
+        Row(
+            Modifier.fillMaxWidth().clickable(remember { MutableInteractionSource() }, null, onClickLabel = "Choose how transfers travel") { open = !open },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                T("Connection", 13.sp, p.g1)
+                T(Drift.mode.label, 17.sp, weight = 500)
+            }
+            Canvas(Modifier.padding(horizontal = 2.dp).size(12.dp).graphicsLayer { rotationZ = turn }) {
+                val w = 1.6.dp.toPx(); val y = size.height / 2; val d = size.width * 0.2f
+                drawLine(p.g1, Offset(w, y - d), Offset(size.width / 2, y + d), w, StrokeCap.Round)
+                drawLine(p.g1, Offset(size.width / 2, y + d), Offset(size.width - w, y - d), w, StrokeCap.Round)
+            }
+        }
+        AnimatedVisibility(
+            open,
+            enter = fadeIn(tween(200)) + androidx.compose.animation.expandVertically(settle()),
+            exit = fadeOut(tween(140)) + androidx.compose.animation.shrinkVertically(settle()),
+        ) {
+            val row = 56.dp
+            Column(Modifier.padding(top = 12.dp)) {
+                Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).border(1.dp, p.g2, RoundedCornerShape(14.dp))) {
+                    Column {
+                        for (m in Mode.entries) Column(
+                            Modifier.fillMaxWidth().height(row).clickable { Drift.useMode(m) }.padding(start = 42.dp, end = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+                        ) {
+                            T(m.label, 15.sp, weight = 500)
+                            T(m.note, 12.sp, p.g1, maxLines = 1)
+                        }
+                    }
+                    // stretches as it travels, like a drop pulled along
+                    val pull = kotlin.math.abs(Drift.mode.ordinal - at).coerceAtMost(1f)
+                    Canvas(Modifier.fillMaxWidth().height(row * Mode.entries.size)) {
+                        val r = 5.5.dp.toPx(); val long = r * (1f + pull * 0.9f)
+                        val c = Offset(21.dp.toPx(), row.toPx() * (at + 0.5f))
+                        drawRoundRect(p.fg, Offset(c.x - r, c.y - long), androidx.compose.ui.geometry.Size(r * 2, long * 2), androidx.compose.ui.geometry.CornerRadius(r))
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                T("If the other device is set differently, the safer one is used.", 12.sp, p.g1)
+            }
+        }
+    }
+}
+
+/** "3 of 5 files arrived". Unconfirmed ones are called that, not counted as arrived. */
+private fun tally(count: Int, arrived: Int, missing: Int): String {
+    val unsure = count - arrived - missing
+    return if (unsure == 0) "$arrived of $count files arrived"
+    else "${count - missing} of $count files sent" + if (arrived == 0) ", not confirmed" else ""
+}
+
+private fun outcome(s: PastShare) = when (s.outcome) {
+    TState.Done -> if (s.incoming) "Received" else "Sent"
+    TState.Declined -> "Declined"
+    TState.Cancelled -> "Cancelled"
+    else -> "Failed"
+}
+
+/** Everything sent and received, newest first; tap one for its files and what went wrong. */
+@Composable
+private fun ActivitySheet(close: () -> Unit, open: PastShare?, show: (PastShare?) -> Unit) {
+    val p = LocalPal.current
+    val peek = rememberBackPeek(open != null) { show(null) }
+    val ctx = LocalContext.current
+    Column(Modifier.fillMaxSize().background(p.bg).backPeek(peek).systemBarsPadding().padding(horizontal = 20.dp)) {
+        Row(Modifier.fillMaxWidth().padding(vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            T("Activity", 17.sp, weight = 600, tracking = (-0.02).em)
+            Spacer(Modifier.weight(1f))
+            T(if (open == null) "Close" else "Back", 13.sp, p.g1, modifier = Modifier.clip(RoundedCornerShape(50)).clickable { if (open == null) close() else show(null) }.padding(8.dp))
+        }
+        fun whenIt(at: Long) = android.text.format.DateUtils.formatDateTime(ctx, at,
+            android.text.format.DateUtils.FORMAT_SHOW_TIME or android.text.format.DateUtils.FORMAT_SHOW_DATE or android.text.format.DateUtils.FORMAT_ABBREV_ALL)
+        if (open == null) {
+            if (History.shares.isEmpty()) T("Nothing yet. Things you send and receive show up here.", 13.sp, p.g1)
+            androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxSize()) {
+                items(History.shares.size) { i ->
+                    val s = History.shares.getOrNull(i) ?: return@items
+                    Row(Modifier.fillMaxWidth().clickable { show(s) }.padding(vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            T(s.title, 15.sp, weight = 500, maxLines = 1)
+                            T("${if (s.incoming) "From" else "To"} ${s.peer} · ${whenIt(s.at)}", 12.sp, p.g1, maxLines = 1)
+                        }
+                        val partly = s.outcome != TState.Done && s.count > 1 && s.missing < s.count
+                        T((if (partly) "${s.count - s.missing} of ${s.count}" else outcome(s)).uppercase(), 11.sp, if (s.outcome == TState.Done) p.g1 else p.fg, mono = true, tracking = 0.06.em)
+                    }
+                }
+                // at the end of the list, out of the way of the taps that get you here, and it asks once more
+                if (History.shares.isNotEmpty()) item {
+                    var sure by remember { mutableStateOf(false) }
+                    LaunchedEffect(sure) { if (sure) { delay(4000); sure = false } }
+                    T(if (sure) "Tap again to clear everything" else "Clear activity", 13.sp, if (sure) p.fg else p.g1,
+                        modifier = Modifier.padding(top = 10.dp, bottom = 24.dp).clip(RoundedCornerShape(50)).clickable { if (sure) History.clear() else sure = true }.padding(vertical = 8.dp))
+                }
+            }
+        } else androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxSize()) {
+            item {
+                Column(Modifier.padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    T("${if (open.incoming) "From" else "To"} ${open.peer} · ${whenIt(open.at)}", 13.sp, p.g1, maxLines = 1)
+                    T(outcome(open), 28.sp, weight = 600, tracking = (-0.03).em)
+                    if (open.outcome != TState.Done && open.count > 1) T(tally(open.count, open.arrived, open.missing), 14.sp, weight = 500)
+                    open.error?.let { T(it, 13.sp, p.g1) }
+                }
+            }
+            if (open.files.isEmpty()) item { T(open.title, 15.sp, weight = 500, maxLines = 3) }
+            items(open.files.size) { i ->
+                val f = open.files[i]
+                Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        T(f.name, 14.sp, weight = 500, maxLines = 1)
+                        T(listOfNotNull(f.folder, size(f.size)).joinToString(" · "), 12.sp, p.g1, maxLines = 1)
+                    }
+                    T(when (f.end) {
+                        FileEnd.Arrived -> if (open.incoming) "SAVED" else "ARRIVED"
+                        FileEnd.Sent -> "NOT CONFIRMED"
+                        FileEnd.Missing -> "DIDN'T ARRIVE"
+                    }, 11.sp, if (f.end == FileEnd.Missing) p.fg else p.g1, mono = true, tracking = 0.06.em)
+                }
+            }
+            if (open.count > open.files.size) item { T("and ${open.count - open.files.size} more", 13.sp, p.g1, modifier = Modifier.padding(vertical = 8.dp)) }
         }
     }
 }
@@ -679,6 +963,7 @@ private fun StatusLine(r: Route) {
         r == Route.Pick -> "looking"
         Drift.visibility == Visibility.Hidden -> "hidden"
         Drift.visibility == Visibility.Always -> "visible"
+        Drift.visibility == Visibility.Trusted -> "trusted only"
         else -> {
             val left = ((Drift.visibleUntil - now) / 1000).coerceAtLeast(0)
             "visible %d:%02d".format(left / 60, left % 60)
@@ -693,6 +978,7 @@ private fun linkName(medium: String?) = when (medium ?: "bluetooth") {
     "lan" -> "Wi-Fi"
     "hotspot", "direct", "phone_hosted" -> "Direct link"
     "same_hotspot" -> "Hotspot"
+    "dual" -> "Direct + Wi-Fi"
     else -> medium!!
 }
 
@@ -704,6 +990,7 @@ private fun linkDetail(medium: String?) = when (medium ?: "bluetooth") {
     "direct" -> "Wi-Fi Direct"
     "phone_hosted" -> "Phone's Wi-Fi Direct"
     "same_hotspot" -> "Your hotspot"
+    "dual" -> "Wi-Fi Direct + Wi-Fi"
     else -> medium!!
 }
 
@@ -750,7 +1037,9 @@ private fun NoticeCard() {
         Row(
             Modifier.padding(top = 56.dp, start = 16.dp, end = 16.dp).fillMaxWidth()
                 .clip(RoundedCornerShape(14.dp)).background(p.bg).border(1.dp, p.g2, RoundedCornerShape(14.dp))
-                .padding(14.dp),
+                // the card sits over the top bar: a tap that misses × must not open Settings behind it
+                .clickable(remember { MutableInteractionSource() }, null) {}
+                .padding(start = 14.dp, top = 14.dp, bottom = 14.dp),
             verticalAlignment = Alignment.Top,
         ) {
             InfoMark(p.fg)
@@ -759,7 +1048,11 @@ private fun NoticeCard() {
                 cur.detail?.let { T(it, 12.5.sp, p.g1) }
                 cur.action?.let { (label, run) -> Spacer(Modifier.height(6.dp)); Pill(label, primary = true, tight = true) { run() } }
             }
-            T("×", 18.sp, p.g1, modifier = Modifier.clip(RoundedCornerShape(50)).clickable { Drift.notice = null }.padding(horizontal = 6.dp))
+            // a finger-sized target, reaching into the card's corner
+            Box(
+                Modifier.offset(y = (-14).dp).size(48.dp).clip(RoundedCornerShape(50)).clickable(onClickLabel = "Dismiss") { Drift.notice = null },
+                contentAlignment = Alignment.Center,
+            ) { T("×", 20.sp, p.g1) }
         }
     }
 }

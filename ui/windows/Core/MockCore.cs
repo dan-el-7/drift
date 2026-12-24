@@ -38,7 +38,8 @@ public sealed class MockCore : ICore
         return i >= 0 && i + 1 < a.Length ? a[i + 1] : Random.Shared.Next(1000, 10000).ToString();
     }
 
-    public void Start(string deviceName, string downloadDir)
+    public void SetMode(string mode) { }
+    public void Start(string deviceName, string downloadDir, string mode = "direct")
     {
         _dir = downloadDir;
         _ = Task.Run(async () =>
@@ -165,7 +166,7 @@ public sealed class MockCore : ICore
         if (had) Emit(new { t = "done", share, outcome = "cancelled" });
     }
 
-    public void SetVisible(bool everyone) { }
+    public void SetVisible(bool everyone, bool trusted = false) { }
 
     public void Configure(string deviceName, string downloadDir) => _dir = downloadDir;
 

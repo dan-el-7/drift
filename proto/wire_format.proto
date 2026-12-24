@@ -216,6 +216,32 @@ message V1Frame {
   optional CertificateInfoFrame certificate_info = 6 [deprecated = true];
   optional ProgressUpdateFrame progress_update = 7 [deprecated = true];
   optional BindingFrame bindings = 8;
+
+  // Drift only, between two Drift devices (type stays unset: older versions ignore the frame).
+  optional DriftFrame drift = 1000;
+}
+
+// Not part of Quick Share.
+message DriftFrame {
+  // First frame of a session: what this side supports beyond Quick Share.
+  optional bool hello = 1;
+  // With hello: the connection mode picked here (1 Wi-Fi only, 2 Direct, 3 Dual). The smaller of the two
+  // is used, so the safer choice wins whichever side made it.
+  optional int32 mode = 2;
+  // Receiver to sender: this file is complete and saved.
+  optional int64 saved_payload_id = 3;
+  optional DualFrame dual = 4;
+}
+
+// Dual mode's second link.
+message DualFrame {
+  // Receiver: connect it here.
+  optional bytes ip = 1;
+  optional int32 port = 2;
+  // Receiver: these numbered chunks arrived on it.
+  repeated int32 arrived = 3 [packed = true];
+  // Receiver: it closed.
+  optional bool closed = 4;
 }
 
 // An introduction packet sent by the sending side. Contains a list of files

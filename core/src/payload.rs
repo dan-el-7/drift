@@ -219,6 +219,20 @@ pub fn file_chunk(id: i64, total_size: i64, file_name: &str, offset: i64, body: 
     offline(f)
 }
 
+/// Number a file chunk (Drift's Dual mode: chunks travel on two links and are put back in order).
+pub fn set_index(f: &mut nc::OfflineFrame, index: i32) {
+    if let Some(c) = f.v1.as_mut().and_then(|v| v.payload_transfer.as_mut()).and_then(|p| p.payload_chunk.as_mut()) {
+        c.index = Some(index);
+    }
+}
+
+pub fn index(f: &nc::OfflineFrame) -> Option<i32> {
+    use nc::payload_transfer_frame::payload_header::PayloadType;
+    let p = f.v1.as_ref()?.payload_transfer.as_ref()?;
+    (p.payload_header.as_ref()?.r#type == Some(PayloadType::File as i32)).then_some(())?;
+    p.payload_chunk.as_ref()?.index
+}
+
 /// Client side of connection setup: our ConnectionRequest.
 pub fn connection_request(
     endpoint_id: &str,

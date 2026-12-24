@@ -61,6 +61,10 @@ impl Rung {
     pub fn disrupts_phone(self) -> bool {
         matches!(self, Rung::PcHostedHotspot | Rung::PeerHostedHotspot)
     }
+    /// Uses the network both devices are on (all Wi-Fi only mode allows).
+    pub fn is_lan(self) -> bool {
+        matches!(self, Rung::Lan | Rung::PeerHostedLan)
+    }
     pub fn label(self) -> &'static str {
         match self {
             Rung::PcHostedHotspot => "Hotspot (PC-hosted)",
@@ -264,6 +268,18 @@ impl Upgrader {
         )
     }
 
+    /// The ladder, once both sides' mode is known; starts it.
+    pub fn set_ladder(&mut self, rungs: Vec<Rung>) {
+        self.configured = rungs.clone();
+        self.ladder = rungs.into();
+        self.advance();
+    }
+
+    /// Done choosing a link: on a direct one, with nothing in progress.
+    pub fn settled_on_direct(&self) -> bool {
+        !self.busy() && matches!(self.active, Some(Rung::PhoneHosted | Rung::PcHostedDirect | Rung::PcHostedHotspot))
+    }
+
     pub fn busy(&self) -> bool {
         self.current.is_some() || self.awaiting_peer.is_some()
     }
@@ -349,6 +365,12 @@ impl Upgrader {
         let eid = self.endpoint_id.clone();
         let t = self.timeouts;
         let reverse = self.peer_drift;
+        let mut t = t;
+        if reverse {
+            // A Drift PC says so when it can't join, so there's no need to guess with a short timeout. A
+            // first pairing took it 49 s; giving up at 25 s threw a finished link away.
+            t.hosted = t.hosted.max(Duration::from_secs(70));
+        }
         let (path_tx, path_rx) = if matches!(rung, Rung::PhoneHosted | Rung::PeerHostedHotspot | Rung::PeerHostedLan) || (rung == Rung::PcHostedDirect && reverse) {
             let (tx, rx) = oneshot::channel();
             (Some(tx), Some(rx))
@@ -391,9 +413,8 @@ impl Upgrader {
                     tracing::info!(from = ?prev, to = ?rung, "second handover: moving off LAN");
                 }
                 tracing::info!(rung = ?rung, ?setup, encrypted, "upgrade channel ready; handing over");
-                self.writer.pause_for(wr, encrypted);
-                self.writer.send_on_prior(payload::bwu_event(BwuEvent::LastWriteToPriorChannel));
                 self.switch.switch_to(rd, encrypted);
+                self.writer.hand_over(wr, encrypted);
                 self.guard = guard;
                 self.active = Some(rung);
                 // LAN with a Drift peer is only the first stage: start on the faster link now
@@ -546,8 +567,7 @@ async fn accept_client(listener: TcpListener, timeout: Duration) -> Result<(BoxR
     let (sock, peer) = tokio::time::timeout(timeout, listener.accept())
         .await
         .map_err(|_| anyhow!("phone did not connect within {timeout:?}"))??;
-    sock.set_nodelay(true)?;
-    crate::channel::tune(&sock);
+    let sock = crate::channel::Link::new(sock);
     if std::env::var_os("DRIFT_PROBE").is_some() {
         spawn_link_probe(peer.ip());
     }
@@ -657,11 +677,11 @@ async fn connect_reverse(info: &Upi, eid: &str) -> Result<(BoxRead, BoxWrite)> {
     for _ in 0..8 {
         match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
             Ok(Ok(sock)) => {
-                sock.set_nodelay(true)?;
-                crate::channel::tune(&sock);
+                let sock = crate::channel::Link::new(sock);
                 let (mut rd, mut wr) = tokio::io::split(sock);
                 write_frame(&mut wr, &payload::bwu_client_introduction(eid).encode_to_vec()).await?;
-                let ack = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut rd)).await.map_err(|_| anyhow!("no intro ack"))??;
+                // a link this new can lose a packet or two: 3 s went by once before the ack got here
+                let ack = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut rd)).await.map_err(|_| anyhow!("no intro ack"))??;
                 let ack = nc::OfflineFrame::decode(ack.as_slice())?;
                 let ok = ack.v1.and_then(|v| v.bandwidth_upgrade_negotiation).and_then(|b| b.event_type)
                     == Some(BwuEvent::ClientIntroductionAck as i32);
@@ -695,9 +715,10 @@ async fn host_lan(peer_ip: Option<Ipv4Addr>, writer: &Writer, informed: &AtomicB
     // The phone reports its IP when we receive; when we send it usually doesn't,
     // so fall back to our own address on the local network.
     let ip = match peer_ip {
-        Some(p) => local_ip_towards(p)?,
-        None => lan_ip().ok_or_else(|| anyhow!("no local network address to offer"))?,
-    };
+        Some(p) => local_ip_towards(p).ok().filter(|ip| !on_mobile_data(*ip)).or_else(lan_ip),
+        None => lan_ip(),
+    }
+    .ok_or_else(|| anyhow!("no local network address to offer (not on Wi-Fi?)"))?;
     tracing::info!(%ip, "offering LAN path");
     let listener = TcpListener::bind((ip, 0)).await?;
     let port = listener.local_addr()?.port();
@@ -713,7 +734,7 @@ pub fn lan_ip() -> Option<Ipv4Addr> {
     let mut c: Vec<(bool, Ipv4Addr)> = if_addrs::get_if_addrs()
         .ok()?
         .into_iter()
-        .filter(|i| !i.is_loopback() && !i.is_p2p && i.oper_status == if_addrs::IfOperStatus::Up)
+        .filter(|i| !i.is_loopback() && !i.is_p2p && !is_mobile_iface(&i.name) && i.oper_status == if_addrs::IfOperStatus::Up)
         .filter_map(|i| match i.ip() {
             std::net::IpAddr::V4(ip) if lan_candidate(ip) => {
                 let n = i.name.to_lowercase();
@@ -724,6 +745,22 @@ pub fn lan_ip() -> Option<Ipv4Addr> {
         .collect();
     c.sort_by_key(|(not_wifi, _)| *not_wifi);
     c.first().map(|(_, ip)| *ip)
+}
+
+/// `ip` belongs to a phone's mobile-data interface: nobody nearby can reach it. Off Wi-Fi, the route
+/// to a private address goes out over mobile data, so it was offered as "our LAN address".
+pub fn on_mobile_data(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    if o[0] == 192 && o[1] == 0 && o[2] == 0 {
+        return true; // 464XLAT, IPv4 over an IPv6-only mobile network
+    }
+    if_addrs::get_if_addrs().is_ok_and(|ifs| ifs.iter().any(|i| i.ip() == std::net::IpAddr::V4(ip) && is_mobile_iface(&i.name)))
+}
+
+fn is_mobile_iface(name: &str) -> bool {
+    let n = name.to_lowercase();
+    let n = n.strip_prefix("v4-").unwrap_or(&n);
+    ["rmnet", "ccmni", "pdp", "wwan", "clat"].iter().any(|p| n.starts_with(p))
 }
 
 /// Android's hotspot (SoftAP) interface names; the STA is wlan0, Wi-Fi Direct p2p*.
@@ -762,9 +799,14 @@ pub fn on_my_hotspot(peer: Ipv4Addr) -> bool {
     })
 }
 
-fn lan_candidate(ip: Ipv4Addr) -> bool {
+/// An address on a Wi-Fi Direct group or a Windows hosted network, not on a shared one.
+pub fn on_direct_link(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
-    ip.is_private() && !(o[0] == 192 && o[1] == 168 && (o[2] == 137 || o[2] == 49))
+    o[0] == 192 && o[1] == 168 && (o[2] == 137 || o[2] == 49)
+}
+
+fn lan_candidate(ip: Ipv4Addr) -> bool {
+    ip.is_private() && !on_direct_link(ip)
 }
 
 /// Non-DFS 5 GHz channels: a hint for the phone's GO channel (often ignored).
@@ -800,7 +842,7 @@ async fn join_phone_group(platform: &dyn Platform, writer: &Writer, path_rx: one
 
 /// Join a Wi-Fi Direct group the other side hosts (WIFI_DIRECT credentials) as a P2P client, and
 /// connect to it (retrying while the address comes up). Our side keeps its own Wi-Fi.
-pub(crate) async fn join_direct(platform: &dyn Platform, info: &Upi) -> Result<(TcpStream, Guard)> {
+pub(crate) async fn join_direct(platform: &dyn Platform, info: &Upi) -> Result<(crate::channel::Link, Guard)> {
     let creds: WifiDirectCredentials = info.wifi_direct_credentials.clone().ok_or_else(|| anyhow!("no Wi-Fi Direct credentials"))?;
     let joined = join_group_only(platform, info).await?;
     let gw = creds.gateway.clone().filter(|g| !g.is_empty() && g != "0.0.0.0").unwrap_or_else(|| joined.remote_ip.clone());
@@ -809,8 +851,7 @@ pub(crate) async fn join_direct(platform: &dyn Platform, info: &Upi) -> Result<(
     for _ in 0..10 {
         match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect((gw.as_str(), port))).await {
             Ok(Ok(s)) => {
-                s.set_nodelay(true)?;
-                crate::channel::tune(&s);
+                let s = crate::channel::Link::new(s);
                 return Ok((s, joined.guard));
             }
             Ok(Err(e)) => last_err = Some(e.to_string()),
@@ -833,7 +874,7 @@ pub(crate) async fn join_group_only(platform: &dyn Platform, info: &Upi) -> Resu
 }
 
 /// Join a hotspot the other side offered and connect to it (retrying while the address comes up).
-pub(crate) async fn join_hotspot(platform: &dyn Platform, info: &Upi) -> Result<(TcpStream, Guard)> {
+pub(crate) async fn join_hotspot(platform: &dyn Platform, info: &Upi) -> Result<(crate::channel::Link, Guard)> {
     let c = info.wifi_hotspot_credentials.clone().ok_or_else(|| anyhow!("no hotspot credentials"))?;
     let gw: Ipv4Addr = c.gateway.clone().unwrap_or_default().parse().map_err(|_| anyhow!("bad hotspot gateway {:?}", c.gateway))?;
     let addr = std::net::SocketAddrV4::new(gw, c.port.unwrap_or(0) as u16);
@@ -845,8 +886,7 @@ pub(crate) async fn join_hotspot(platform: &dyn Platform, info: &Upi) -> Result<
     for _ in 0..10 {
         match tokio::time::timeout(Duration::from_secs(4), connect_via(&connect, addr)).await {
             Ok(Ok(s)) => {
-                s.set_nodelay(true)?;
-                crate::channel::tune(&s);
+                let s = crate::channel::Link::new(s);
                 return Ok((s, guard));
             }
             Ok(Err(e)) => last_err = format!("{e:#}"),
@@ -873,8 +913,7 @@ async fn join_peer_lan(writer: &Writer, path_rx: oneshot::Receiver<Upi>, eid: &s
     let sock = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr))
         .await
         .map_err(|_| anyhow!("LAN connect timeout (the network may keep devices apart)"))??;
-    sock.set_nodelay(true)?;
-    crate::channel::tune(&sock);
+    let sock = crate::channel::Link::new(sock);
     let (mut rd, mut wr) = tokio::io::split(sock);
     write_frame(&mut wr, &payload::bwu_client_introduction(eid).encode_to_vec()).await?;
     let ack = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut rd)).await.map_err(|_| anyhow!("no intro ack"))??;

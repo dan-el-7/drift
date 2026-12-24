@@ -16,7 +16,7 @@ Grab the latest build from [Releases](https://github.com/dan-el-7/drift/releases
 ## Using it
 
 - **Receive.** Leave Drift open (or in the tray). On the phone, share something → Quick Share → pick your PC. Check the code matches, then accept.
-- **Send.** Drop files onto the window, or click **Send files**, and tap a device.
+- **Send.** Drop files or folders onto the window, or click **Send**, and tap a device.
 - **Trust a device.** On a request from a Drift device, choose **Always accept** and it won't ask again.
 - **On Android** there's a Quick Settings tile that makes you visible for 10 minutes, and Drift shows up in the share sheet and in "Open with".
 
@@ -26,7 +26,7 @@ Quit Google's own Quick Share app on the PC while using Drift, or phones may fin
 
 ## If something goes wrong
 
-Grab the log right after it happens. Drift starts a fresh one each time it opens, so restarting first loses it.
+Drift keeps the logs of the current session and the three before it (`core.log`, then `core.1.log` and up).
 
 **Windows** (PowerShell): copies it to your Desktop.
 
@@ -34,15 +34,9 @@ Grab the log right after it happens. Drift starts a fresh one each time it opens
 Copy-Item "$env:APPDATA\Drift\core.log" "$HOME\Desktop\drift-pc.log"
 ```
 
-**Android**: plug the phone in with USB debugging on, then:
-
-```sh
-adb shell run-as app.drift cat files/core.log > drift-phone.log
-```
+**Android**: Settings, then **Share log** at the bottom.
 
 Open an [issue](https://github.com/dan-el-7/drift/issues) with what you did and attach the logs. They include your device names and local IP addresses, so look them over before posting.
-
-<sub>(You can tap the button on the bottom left to share logs on the Android client with ease, desktop logs live in %APPDATA%\Drift\core.log for Windows)</sub>
 
 ## Building
 

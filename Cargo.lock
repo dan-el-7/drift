@@ -274,12 +274,14 @@ dependencies = [
  "anyhow",
  "drift-core",
  "if-addrs",
+ "libc",
  "prost",
  "rand",
  "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -8,15 +8,17 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use drift_core::payload::{self, BwuEvent};
 use drift_core::proto::connections as nc;
+use drift_core::proto::sharing::DualFrame;
 use drift_core::secure;
 use drift_core::sharing::{Action, Event, IncomingFile, IncomingText, ReceiveSession, State};
 use drift_core::ukey2::Role;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::channel::{self, spawn_reader, spawn_writer};
+use crate::channel::{self, BoxRead, spawn_reader, spawn_writer};
 use crate::handshake::{Connected, LocalIdentity};
 use crate::health::Health;
+use crate::mode::Mode;
 use crate::upgrade::{Platform, Rung, Timeouts, Upgrader};
 
 #[derive(Clone, Debug)]
@@ -67,10 +69,12 @@ pub enum ReceiveEvent {
     MediumChanged { medium: Medium, setup: Option<Duration> },
     Progress { received: u64, total: u64, bytes_per_sec: f64 },
     Text { item: IncomingText, content: String },
-    FileSaved { path: PathBuf, bytes: u64 },
+    FileSaved { path: PathBuf, bytes: u64, index: usize },
     Completed,
     Declined,
     Cancelled,
+    /// The mode both sides follow in this share.
+    Mode(crate::mode::Mode),
     /// F4: the upgraded link stopped carrying data. The partial file is kept;
     /// the medium is benched so a retry uses the next rung.
     Stalled { medium: Medium, after: Duration },
@@ -88,7 +92,34 @@ fn sanitize(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let cleaned: String = base.chars().map(|c| if c.is_control() || r#"<>:"|?*"#.contains(c) { '_' } else { c }).collect();
     let cleaned = cleaned.trim().trim_matches('.').to_string();
-    if cleaned.is_empty() { "file".into() } else { cleaned }
+    if cleaned.is_empty() { "file".into() } else { not_reserved(cleaned) }
+}
+
+/// Windows device names ("CON", "nul.txt") can't be files.
+fn not_reserved(name: String) -> String {
+    let stem = name.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.ends_with(|c: char| c.is_ascii_digit()));
+    if cfg!(windows) && device { format!("_{name}") } else { name }
+}
+
+/// Where a file that came in a folder goes: the folder rebuilt under `dir`, each part cleaned like a
+/// file name, so nothing the sender writes ("..", "C:\\", "/etc") leads outside it. The top folder is
+/// always a new one for this share ("Trip (1)" if there is a "Trip"): never mixed into an old one.
+fn folder_for(dir: &Path, parent: Option<&str>, tops: &mut HashMap<String, String>) -> PathBuf {
+    let mut parts = parent.unwrap_or("").split(['/', '\\']).map(str::trim).filter(|p| !p.is_empty() && !p.chars().all(|c| c == '.')).take(32);
+    let Some(top) = parts.next() else { return dir.to_path_buf() };
+    let top = tops.entry(top.to_owned()).or_insert_with(|| {
+        let name = sanitize_kept(top);
+        (0..).map(|i| if i == 0 { name.clone() } else { format!("{name} ({i})") }).find(|n| !dir.join(n).exists()).unwrap()
+    });
+    parts.fold(dir.join(top), |d, p| d.join(sanitize_kept(p)))
+}
+
+/// `sanitize`, but ".git" keeps its dot: inside a folder, names have to survive the trip.
+fn sanitize_kept(name: &str) -> String {
+    let clean = sanitize(name);
+    if name.trim().starts_with('.') && !name.trim().starts_with("..") { format!(".{clean}") } else { clean }
 }
 
 /// The receive ladder for this peer: for a Drift peer, the phone-hosted Wi-Fi Direct link, then LAN,
@@ -135,6 +166,33 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
         .unwrap()
 }
 
+/// Dual mode's second link, on this side.
+enum Side {
+    Open { frames: mpsc::Receiver<Result<nc::OfflineFrame, crate::channel::ReadError>>, _switch: crate::channel::ReaderSwitch },
+    /// Offered and not (yet) connected, or closed.
+    Over,
+}
+
+/// Where the sender can reach us on the network we share.
+async fn offer_side(peer: Option<std::net::Ipv4Addr>) -> Result<(tokio::net::TcpListener, std::net::Ipv4Addr, u16)> {
+    let ip = peer
+        .and_then(|p| crate::upgrade::local_ip_towards(p).ok())
+        .filter(|ip| !crate::upgrade::on_mobile_data(*ip) && !crate::upgrade::on_direct_link(*ip))
+        .or_else(crate::upgrade::lan_ip)
+        .ok_or_else(|| anyhow!("not on a network"))?;
+    let l = tokio::net::TcpListener::bind((ip, 0)).await?;
+    let port = l.local_addr()?.port();
+    Ok((l, ip, port))
+}
+
+fn in_order(session: &mut ReceiveSession, frames: Vec<nc::OfflineFrame>) -> Result<Vec<Action>> {
+    let mut out = vec![];
+    for f in frames {
+        out.extend(session.on_frame(&f)?);
+    }
+    Ok(out)
+}
+
 /// Run a connected share to completion. Returns when the phone disconnects,
 /// the share finishes, or an error occurs.
 pub async fn run(
@@ -147,6 +205,7 @@ pub async fn run(
     let pin = conn.pin();
     let peer = conn.peer.clone();
     let conn_auth = conn.handshake.auth_string;
+    let conn_keys = conn.handshake.clone();
     let (sealer, opener) = secure::split(&conn.handshake.session_keys(Role::Server));
     let (writer, writer_task) = spawn_writer(conn.wr, sealer);
     let (mut frames, switch) = spawn_reader(conn.rd, opener, cfg.hold_after_switch);
@@ -175,9 +234,15 @@ pub async fn run(
     // On a LAN start the file is already moving (the sender doesn't hold on LAN), so Wi-Fi Direct is
     // tried alongside and takes over mid-share when it comes up; if it fails, the share stays on LAN.
     let ladder = drift_ladder(&cfg.ladder, peer.info.as_ref(), single_hop);
+    let our_mode = local.mode.unwrap_or_else(crate::mode::ours);
+    let allow = |m: Mode, l: &[Rung]| -> Vec<Rung> { l.iter().copied().filter(|r| m != Mode::WifiOnly || r.is_lan()).collect() };
+    // A Drift sender that says hello tells its mode first (a round trip): nothing is set up before that,
+    // or we'd host a group the other side has switched off. Stock and older Drift: our own mode decides.
+    let mut awaiting_hello = peer.info.as_ref().and_then(|i| i.drift_version()).is_some_and(|v| v >= 2);
+    let connected = Instant::now();
     let (mut upgrader, mut upgrade_events) =
         Upgrader::new(
-            ladder,
+            if awaiting_hello { vec![] } else { allow(our_mode, &ladder) },
             platform,
             cfg.health.clone(),
             cfg.timeouts,
@@ -196,6 +261,14 @@ pub async fn run(
     if let Some(k) = &local.device_key {
         session.set_trust(k.clone(), conn_auth, peer_drift);
     }
+    if peer_drift {
+        session.set_drift(our_mode);
+    }
+    let mut order: Vec<i64> = vec![]; // payload ids, as announced
+    let mut tops = HashMap::new();
+    let mut reorder = crate::dual::Reorder::default();
+    let mut side: Option<Side> = None;
+    let (side_tx, mut side_rx) = mpsc::unbounded_channel::<Result<(BoxRead, drift_core::secure::Opener)>>();
     let mut decision: Option<oneshot::Receiver<bool>> = None;
     let mut open: HashMap<i64, OpenFile> = HashMap::new();
     let mut total: u64 = 0;
@@ -242,13 +315,55 @@ pub async fn run(
                             upgrader.on_peer_retry();
                             vec![]
                         }
-                        _ => session.on_frame(&frame)?,
+                        _ => match payload::index(&frame).filter(|_| session.drift().agreed(our_mode) == Mode::Dual) {
+                            Some(i) => in_order(&mut session, reorder.push(i, frame)?)?,
+                            None => session.on_frame(&frame)?,
+                        },
+                    }
+                }
+                // Dual mode: the sender connected the second link
+                Some(r) = side_rx.recv() => {
+                    match r {
+                        Ok((rd, opener)) => {
+                            tracing::info!("second link connected");
+                            // (keep the switch: the reader ends without it)
+                            let (frames, _switch) = spawn_reader(rd, opener, None);
+                            side = Some(Side::Open { frames, _switch });
+                        }
+                        Err(e) => tracing::info!("no second link: {e:#}"),
+                    }
+                    vec![]
+                }
+                f = async { match side.as_mut() { Some(Side::Open { frames, .. }) => frames.recv().await, _ => std::future::pending().await } } => {
+                    match f {
+                        Some(Ok(frame)) => match payload::index(&frame) {
+                            Some(i) => {
+                                let mut out = in_order(&mut session, reorder.push(i, frame)?)?;
+                                out.extend(session.dual(DualFrame { arrived: vec![i], ..Default::default() }));
+                                out
+                            }
+                            None => vec![],
+                        },
+                        _ => {
+                            tracing::info!("second link closed");
+                            side = Some(Side::Over);
+                            session.dual(DualFrame { closed: Some(true), ..Default::default() })
+                        }
                     }
                 }
                 _ = watchdog.tick() => {
                     // The bootstrap (Bluetooth) is slow but steady (~3.4 s per 512 KB
                     // chunk), so it gets a 4x longer limit than an upgraded link.
-                    let limit = if upgrader.active.is_some() { cfg.stall_timeout } else { cfg.stall_timeout * 4 };
+                    if awaiting_hello && connected.elapsed() > Duration::from_secs(3) {
+                        awaiting_hello = false; // never came: go by our own mode
+                        upgrader.set_ladder(allow(our_mode, &ladder));
+                    }
+                    let limit = match upgrader.active {
+                        // shared Wi-Fi can be weak and pause for longer than a direct link that works
+                        Some(Rung::Lan | Rung::PeerHostedLan) => cfg.stall_timeout * 3,
+                        Some(_) => cfg.stall_timeout,
+                        None => cfg.stall_timeout * 4,
+                    };
                     let stalled = session.state() == State::Receiving
                         && !open.is_empty()
                         && last_data.elapsed() >= limit;
@@ -291,18 +406,46 @@ pub async fn run(
                 }
             };
 
+            if awaiting_hello && session.drift().greeted() {
+                awaiting_hello = false;
+                let mode = session.drift().agreed(our_mode);
+                tracing::info!(ours = our_mode.name(), used = mode.name(), "connection mode");
+                let _ = events.send(ReceiveEvent::Mode(mode));
+                upgrader.set_ladder(allow(mode, &ladder));
+            }
+            // Dual: the direct link is up, so offer the network as a second one
+            if side.is_none() && session.state() == State::Receiving && upgrader.settled_on_direct() && session.drift().agreed(our_mode) == Mode::Dual {
+                side = Some(Side::Over); // one try per share
+                match offer_side(peer.ip).await {
+                    Ok((listener, ip, port)) => {
+                        tracing::info!(%ip, "offering the network as a second link");
+                        for a in session.dual(DualFrame { ip: Some(ip.octets().to_vec()), port: Some(port as i32), ..Default::default() }) {
+                            if let Action::Send(f) = a {
+                                writer.send(f);
+                            }
+                        }
+                        let (tx, hs) = (side_tx.clone(), conn_keys.clone());
+                        tokio::spawn(async move { let _ = tx.send(crate::dual::accept(listener, &hs).await); });
+                    }
+                    Err(e) => tracing::info!("no second link: {e:#}"),
+                }
+            }
+
             for a in actions {
                 match a {
                     Action::Send(f) => writer.send(f),
                     Action::Event(Event::Introduction { files, texts }) => {
                         total = files.iter().map(|f| f.size.max(0) as u64).sum::<u64>() + texts.iter().map(|t| t.size.max(0) as u64).sum::<u64>();
+                        order = files.iter().map(|f| f.payload_id).collect();
                         let (tx, rx) = oneshot::channel();
                         decision = Some(rx);
                         let _ = events.send(ReceiveEvent::Request { peer: peer.name(), pin: pin.clone(), files, texts, drift: peer_drift, peer_key: session.peer_key().cloned(), decision: tx });
                     }
                     Action::FileOpen(f) => {
-                        tokio::fs::create_dir_all(&cfg.download_dir).await?;
-                        let dest = unique_path(&cfg.download_dir, &sanitize(&f.name));
+                        let dir = folder_for(&cfg.download_dir, f.parent.as_deref(), &mut tops);
+                        tokio::fs::create_dir_all(&dir).await?;
+                        let name = if f.parent.is_some() { sanitize_kept(&f.name) } else { sanitize(&f.name) };
+                        let dest = unique_path(&dir, &name);
                         let part = PathBuf::from(format!("{}.part", dest.display()));
                         let file = tokio::fs::File::create(&part).await.with_context(|| format!("create {}", part.display()))?;
                         crate::stats::reset();
@@ -324,7 +467,12 @@ pub async fn run(
                             drop(of.file);
                             tokio::fs::rename(&of.part, &of.dest).await?;
                             mark_of_the_web(&of.dest).await;
-                            let _ = events.send(ReceiveEvent::FileSaved { path: of.dest, bytes: of.bytes });
+                            let _ = events.send(ReceiveEvent::FileSaved { path: of.dest, bytes: of.bytes, index: order.iter().position(|i| *i == payload_id).unwrap_or(0) });
+                            for a in session.file_saved(payload_id) {
+                                if let Action::Send(f) = a {
+                                    writer.send(f);
+                                }
+                            }
                         }
                     }
                     Action::FileAbort { payload_id } => {
@@ -391,3 +539,30 @@ pub async fn run(
     result
 }
 
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    #[test]
+    fn a_sender_cannot_write_outside_the_download_folder() {
+        let dir = std::env::temp_dir().join("drift-folder-test-none");
+        for parent in ["../../etc", "..\\..\\Windows", "/etc/cron.d", "C:\\Windows", "a/../../b", "...", " .. / .. ", "\\\\host\\share"] {
+            let got = folder_for(&dir, Some(parent), &mut HashMap::new());
+            assert!(got.starts_with(&dir), "{parent}: {got:?}");
+            let rest = got.strip_prefix(&dir).unwrap();
+            assert!(rest.components().all(|c| matches!(c, std::path::Component::Normal(_))), "{parent}: {got:?}");
+        }
+        assert_eq!(folder_for(&dir, None, &mut HashMap::new()), dir);
+        assert_eq!(sanitize_kept(".git"), ".git");
+        assert_eq!(sanitize_kept("../x"), "x");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn device_names_are_not_files() {
+        assert_eq!(sanitize("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize("COM1"), "_COM1");
+        assert_eq!(sanitize("console.txt"), "console.txt");
+    }
+}

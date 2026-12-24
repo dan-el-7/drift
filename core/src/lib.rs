@@ -1,6 +1,7 @@
 //! Drift core: Quick Share / Nearby Connections protocol, no OS dependencies.
 
 pub mod ble;
+pub mod drift;
 pub mod endpoint;
 pub mod framing;
 pub mod payload;

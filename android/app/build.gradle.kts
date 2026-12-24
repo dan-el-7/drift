@@ -12,8 +12,8 @@ android {
         applicationId = "app.drift"
         minSdk = 31 // RenderEffect (Ink's blur + threshold)
         targetSdk = 37
-        versionCode = 9
-        versionName = "0.2.8"
+        versionCode = 10
+        versionName = "0.2.9"
         ndk { abiFilters += "arm64-v8a" }
     }
     buildTypes {
@@ -49,8 +49,13 @@ val cargoNdk = tasks.register<Exec>("cargoNdk") {
         ?: System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT") ?: ""
     val ndk = File(sdk, "ndk").listFiles()?.filter { it.isDirectory }?.maxByOrNull { it.name }
     if (ndk != null) environment("ANDROID_NDK_HOME", ndk.absolutePath)
-    // The NDK's clang wrapper can't take paths with an apostrophe: build elsewhere.
-    environment("CARGO_TARGET_DIR", File(System.getenv("LOCALAPPDATA") ?: System.getProperty("java.io.tmpdir"), "drift-build/android-target").absolutePath)
+    // Where the Rust build goes: the repo's own target/ folder, unless the path has an apostrophe (the
+    // NDK's clang wrapper can't take one), then drift-build/ in the closest folder above without one
+    // (C:\Ann's code\drift -> C:\drift-build). DRIFT_ANDROID_TARGET_DIR overrides.
+    val targetDir = System.getenv("DRIFT_ANDROID_TARGET_DIR")?.let(::File)
+        ?: if (!repo.absolutePath.contains('\'')) File(repo, "target/android")
+        else File(generateSequence(repo.absoluteFile) { it.parentFile }.first { !it.absolutePath.contains('\'') }, "drift-build/android-target")
+    environment("CARGO_TARGET_DIR", targetDir.absolutePath)
     // Rust embeds source paths (panic messages): map this machine's folders away. Set here, the
     // config's target rustflags are ignored, so aes_armv8 (.cargo/config.toml) is repeated.
     val home = System.getProperty("user.home")

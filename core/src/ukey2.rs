@@ -147,6 +147,11 @@ impl HandshakeResult {
         pin_from_auth_string(&self.auth_string)
     }
 
+    /// Keys of their own for a second link of this session (Dual mode).
+    pub fn side_link(&self) -> Self {
+        Self { auth_string: self.auth_string, next_secret: hkdf32(b"Drift second link v1", &self.next_secret, b"") }
+    }
+
     pub fn session_keys(&self, role: Role) -> SessionKeys {
         let d2d_client = hkdf32(&D2D_SALT, &self.next_secret, b"client");
         let d2d_server = hkdf32(&D2D_SALT, &self.next_secret, b"server");

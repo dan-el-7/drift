@@ -57,6 +57,7 @@ pub async fn run(paths: Vec<PathBuf>, to: Option<String>, seconds: u64, device_n
 
     let local = drift_net::LocalIdentity {
         device_key: None,
+        mode: None,
         endpoint_id: drift_core::endpoint::random_endpoint_id(),
         #[cfg(windows)]
         wifi_direct_device_name: drift_platform_win::wifi_direct_device_name(),
@@ -78,6 +79,7 @@ pub async fn run(paths: Vec<PathBuf>, to: Option<String>, seconds: u64, device_n
     while let Some(ev) = ev_rx.recv().await {
         match ev {
             SendEvent::PeerKey(k) => println!("Receiver is Drift (device {}).", k.id_hex()),
+            SendEvent::Queued | SendEvent::Mode(_) | SendEvent::BothLinks(_) | SendEvent::FileSent { .. } | SendEvent::FileSaved { .. } => {}
             SendEvent::WaitingForAccept => println!("Waiting for the phone to accept..."),
             SendEvent::Accepted => println!("Accepted, sending."),
             SendEvent::MediumChanged { medium, setup } => println!("Now on {medium} (set up in {setup:.1?})"),

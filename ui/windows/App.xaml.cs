@@ -24,17 +24,14 @@ public partial class App : Application
         };
     }
 
-    private static System.Threading.Mutex? _single;
-
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         // One Drift at a time (two would fight over Bluetooth): a second launch asks the running
         // one to show its window, then leaves. The mock (design) build has its own name.
         var argv0 = Environment.GetCommandLineArgs();
         var key = argv0.Contains("--mock") ? "Drift.Mock" : "Drift";
-        _single = new System.Threading.Mutex(true, $"Local\\{key}.Single", out var first);
         var show = new EventWaitHandle(false, EventResetMode.AutoReset, $"Local\\{key}.Show");
-        if (!first)
+        if (!Program.First)
         {
             show.Set();
             Exit();
@@ -57,6 +54,7 @@ public partial class App : Application
             return;
         }
         _window = new MainWindow(core);
+        Shell.SendRequests.Deliver(p => dq.TryEnqueue(() => _window?.SendFromExplorer(p)));
         // At sign-in, start quietly only when the tray is enabled.
         var atSignIn = argv.Contains("--tray");
         try { atSignIn |= Microsoft.Windows.AppLifecycle.AppInstance.GetCurrent().GetActivatedEventArgs().Kind == Microsoft.Windows.AppLifecycle.ExtendedActivationKind.StartupTask; }

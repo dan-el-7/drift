@@ -53,15 +53,17 @@ pub struct Config {
     pub ladder: Vec<Rung>,
     /// Drift's device key (trust between Drift devices). None = act exactly like stock.
     pub device_key: Option<Arc<drift_core::trust::DeviceKey>>,
+    /// Advertise without a name: only devices that trust us recognise the hint and list us.
+    pub trusted_only: bool,
 }
 
 impl Config {
     pub fn default_ladder() -> Vec<Rung> {
         if cfg!(target_os = "android") {
             // The phone hosts a Wi-Fi Direct group through the app (offered as WIFI_DIRECT; senders
-            // join it on their P2P adapter and keep their Wi-Fi), else ask a Drift sender to host a
-            // hotspot, else LAN.
-            vec![Rung::PcHostedDirect, Rung::PeerHostedHotspot, Rung::Lan]
+            // join it on their P2P adapter and keep their Wi-Fi), else LAN. Not PeerHostedHotspot: stock
+            // senders never offer one, and waiting for it held their file back 10 s.
+            vec![Rung::PcHostedDirect, Rung::Lan]
         } else {
             vec![Rung::PcHostedHotspot, Rung::Lan]
         }
@@ -149,7 +151,7 @@ pub fn local_identity_with(endpoint_id: [u8; 4], device_key: Option<Arc<drift_co
     let (name, os) = (None, OsType::Android);
     #[cfg(not(any(windows, target_os = "android")))]
     let (name, os) = (None, OsType::Linux);
-    LocalIdentity { endpoint_id, device_key, wifi_direct_device_name: name, os }
+    LocalIdentity { endpoint_id, device_key, wifi_direct_device_name: name, os, mode: None }
 }
 
 /// What this device advertises itself as.
@@ -254,7 +256,21 @@ impl Service {
         let eid = endpoint::random_endpoint_id();
         let local = local_identity_with(eid, cfg.device_key.clone());
         // Drift's tag, so other Drift devices know us (stock Quick Share ignores it)
-        let info = EndpointInfo::new_drift(&cfg.device_name, DEVICE_TYPE);
+        let mut info = EndpointInfo::new_drift(&cfg.device_name, DEVICE_TYPE);
+        let hinted = |info: EndpointInfo| {
+            let info = EndpointInfo { visible: false, name: None, ..info };
+            match &cfg.device_key {
+                Some(k) => {
+                    let salt: [u8; 2] = rand::random();
+                    info.with_hint(salt, drift_core::trust::presence_hint(&k.public(), salt))
+                }
+                None => info,
+            }
+        };
+        if cfg.trusted_only {
+            anyhow::ensure!(cfg.device_key.is_some(), "no device key: trusted devices couldn't recognise this one");
+            info = hinted(info);
+        }
         let platform = platform();
         let health = Arc::new(drift_net::Health::default());
 
@@ -288,6 +304,7 @@ impl Service {
         let listener = TcpListener::bind("0.0.0.0:0").await?;
         let port = listener.local_addr()?.port();
         let mdns = (|| -> Result<mdns_sd::ServiceDaemon> {
+            anyhow::ensure!(!nearby::no_mdns(), "switched off (DRIFT_NO_MDNS)");
             let d = mdns_sd::ServiceDaemon::new()?;
             let host = format!("drift-{}.local.", String::from_utf8_lossy(&eid).to_lowercase());
             let txt = info.to_txt();
@@ -308,7 +325,7 @@ impl Service {
             tokio::spawn(async move {
                 let start = tokio::time::Instant::now();
                 loop {
-                    let every = if start.elapsed() < std::time::Duration::from_secs(120) { 10 } else { 60 };
+                    let every = if start.elapsed() < std::time::Duration::from_secs(120) { 10 } else { 20 };
                     tokio::time::sleep(std::time::Duration::from_secs(every)).await;
                     if d2.register(svc.clone()).is_err() {
                         break; // the daemon was shut down (hidden)
@@ -333,7 +350,9 @@ impl Service {
             let r = (|| -> Result<_> {
                 let adapter = bt::adapter_info()?;
                 let rfcomm = bt::start_rfcomm(drift_core::ble::name_uuid(SERVICE_ID), SERVICE_ID, bt_tx)?;
-                let (adv, extended, desc) = if adapter.extended_adv {
+                let (adv, extended, desc) = if cfg.trusted_only {
+                    (drift_core::ble::fast_advertisement(&eid, &info.encode())?, adapter.extended_adv, "Drift hint only".to_string()) // extended where we can: the short kind never reached the phone
+                } else if adapter.extended_adv {
                     let adv = drift_core::ble::regular_advertisement(SERVICE_ID, &eid, &info.encode(), adapter.mac())?;
                     (adv, true, "extended (named)".to_string())
                 } else {
@@ -363,11 +382,7 @@ impl Service {
             let (tx, rx) = mpsc::unbounded_channel();
             *BT_INCOMING.lock().unwrap() = Some(tx);
             ext_rx = Some(rx);
-            let mut adv_info = EndpointInfo { visible: false, name: None, ..info.clone() };
-            if let Some(k) = &cfg.device_key {
-                let salt: [u8; 2] = rand::random();
-                adv_info = adv_info.with_hint(salt, drift_core::trust::presence_hint(&k.public(), salt));
-            }
+            let adv_info = hinted(info.clone());
             match drift_core::ble::fast_advertisement(&eid, &adv_info.encode()) {
                 Ok(adv) => {
                     (x.advertise)(Some(adv));
@@ -402,8 +417,7 @@ impl Service {
                     }
                     r = listener.accept() => match r {
                         Ok((sock, peer)) => {
-                            let _ = sock.set_nodelay(true);
-                            drift_net::channel::tune(&sock);
+                            let sock = drift_net::channel::Link::new(sock);
                             spawn_share(sock, Bootstrap::Lan, peer.to_string(), local.clone(), cfg.clone(), platform.clone(), health.clone(), ev.clone(), shares.clone());
                         }
                         Err(e) => { let _ = ev.send(ServiceEvent::Warning(format!("TCP accept: {e}"))); }

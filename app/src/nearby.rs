@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use drift_core::ble;
 use drift_core::endpoint::{DeviceType, EndpointInfo};
-use drift_net::send::SendEvent;
+use drift_net::send::{SendEvent, SendItem};
 use drift_net::{Health, LocalIdentity, Platform};
 use tokio::sync::mpsc;
 
@@ -55,7 +55,7 @@ pub enum Route {
 pub const DRIFT_BT_SERVICE: &str = "DriftSharing";
 
 /// Recognises trusted Drift devices from their advert's presence hint: (name, Bluetooth address).
-pub type Resolver = Arc<dyn Fn(&EndpointInfo) -> Option<(String, [u8; 6])> + Send + Sync>;
+pub type Resolver = Arc<dyn Fn(&EndpointInfo) -> Option<(String, Option<[u8; 6]>)> + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NearbyDevice {
@@ -115,6 +115,12 @@ impl Roster {
             })
             .collect()
     }
+}
+
+/// Diagnostic: act as on a network that blocks mDNS (campus, office), so Bluetooth has to do it all.
+/// Only in builds with the `diag` feature, never in a release.
+pub fn no_mdns() -> bool {
+    cfg!(feature = "diag") && std::env::var_os("DRIFT_NO_MDNS").is_some()
 }
 
 /// Keeps discovery (beacon, scanners, mDNS browse) running while held.
@@ -183,13 +189,18 @@ pub fn discover_with(resolver: Option<Resolver>) -> Result<(Discovery, mpsc::Unb
             tokio::select! {
                 _ = tick.tick() => {
                     while let Ok(ev) = mdns_rx.try_recv() {
+                        if no_mdns() { continue; }
                         if let mdns_sd::ServiceEvent::ServiceResolved(i) = ev {
                             let Some(eid) = mdns_endpoint_id(i.get_fullname()) else { continue };
-                            let Some(info) = i.get_property_val_str("n").and_then(|n| {
+                            let Some(mut info) = i.get_property_val_str("n").and_then(|n| {
                                 use base64::Engine;
                                 base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(n).ok()
                             }).and_then(|b| EndpointInfo::decode(&b).ok()) else { continue };
                             let Some(ip) = i.get_addresses_v4().into_iter().next() else { continue };
+                            // visible to trusted devices only: no name, a hint those devices recognise
+                            if info.name.is_none() {
+                                info.name = resolver.as_ref().and_then(|r| r(&info)).map(|(name, _)| name);
+                            }
                             let route = Route::Lan { addr: SocketAddr::new(ip.into(), i.get_port()) };
                             if let Some(e) = roster.sighting(eid, &info, route, Instant::now()) { let _ = out_tx.send(e); }
                         }
@@ -208,9 +219,10 @@ pub fn discover_with(resolver: Option<Resolver>) -> Result<(Discovery, mpsc::Unb
                         Some(mac) => Route::Bluetooth { mac },
                         None => {
                             // a trusted Drift phone: nameless, addressless advert with our hint
-                            let Some((name, mac)) = resolver.as_ref().and_then(|r| r(&info)) else { continue };
+                            let Some((name, Some(mac))) = resolver.as_ref().and_then(|r| r(&info)) else { continue };
                             info.name = Some(name);
-                            Route::DriftBluetooth { mac }
+                            // a PC takes Drift on Quick Share's own service, a phone on Drift's
+                            if info.device_type == DeviceType::Laptop { Route::Bluetooth { mac } } else { Route::DriftBluetooth { mac } }
                         }
                     };
                     if let Some(e) = roster.sighting(eid, &info, route, Instant::now()) { let _ = out_tx.send(e); }
@@ -230,6 +242,64 @@ pub fn discover_with(resolver: Option<Resolver>) -> Result<(Discovery, mpsc::Unb
     ))
 }
 
+/// One Bluetooth link at a time per device: a second one to the same service is refused within 0.2 s
+/// (and left the first share in trouble). A send waits here for its turn.
+static BT_TURNS: std::sync::Mutex<Option<HashMap<[u8; 6], Arc<tokio::sync::Semaphore>>>> = std::sync::Mutex::new(None);
+
+async fn bt_turn(mac: [u8; 6], events: &mpsc::UnboundedSender<SendEvent>) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let turns = BT_TURNS.lock().unwrap().get_or_insert_default().entry(mac).or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1))).clone();
+    if let Ok(p) = turns.clone().try_acquire_owned() {
+        return Some(p);
+    }
+    tracing::info!("another send is using the Bluetooth link to this device; waiting for it");
+    let _ = events.send(SendEvent::Queued);
+    turns.acquire_owned().await.ok()
+}
+
+#[cfg(windows)]
+async fn open_bt(mac: [u8; 6], service: &'static str) -> Result<tokio::io::DuplexStream> {
+    use drift_platform_win::bt;
+    let mut a = [0u8; 8];
+    a[2..].copy_from_slice(&mac);
+    let addr = u64::from_be_bytes(a);
+    bt::bridge(tokio::task::spawn_blocking(move || bt::connect_rfcomm_blocking(addr, ble::name_uuid(service))).await??)
+}
+
+#[cfg(not(windows))]
+async fn open_bt(mac: [u8; 6], service: &'static str) -> Result<tokio::net::TcpStream> {
+    let connector = BT_CONNECTOR.read().unwrap().clone();
+    match connector {
+        Some(c) => c(mac, ble::name_uuid(service)).await,
+        None => bail!("Bluetooth sending not implemented on this platform"),
+    }
+}
+
+/// Marks an error where the other device answered but turned the link down each time. (One that doesn't
+/// answer at all takes ~5 s to fail each time: its Bluetooth is stuck, F8.)
+pub const BT_REFUSED: &str = "Bluetooth link refused";
+
+/// `open_bt`, up to three times. A quick refusal: the device is still closing its last link. No answer
+/// (5 s): often just missed, a radio that has been busy with Wi-Fi answers the next call.
+async fn connect_bt(mac: [u8; 6], service: &'static str) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static> {
+    let mut refused = 0;
+    let mut tries = 0;
+    loop {
+        let t = Instant::now();
+        let e = match open_bt(mac, service).await {
+            Ok(s) => return Ok(s),
+            Err(e) => e,
+        };
+        tries += 1;
+        let quick = t.elapsed() < Duration::from_millis(1500);
+        refused += quick as u32;
+        if tries == 3 {
+            return Err(if refused == tries { e.context(BT_REFUSED) } else { e });
+        }
+        tracing::info!(tries, took = ?t.elapsed(), "Bluetooth didn't connect, trying again: {e:#}");
+        tokio::time::sleep(Duration::from_millis(if quick { 1200 } else { 300 })).await;
+    }
+}
+
 /// Send `paths` to `device`, trying its routes in order. `pin_tx` gets the PIN and the
 /// route that connected; events report acceptance, medium changes, progress and the outcome.
 pub async fn send(
@@ -244,13 +314,14 @@ pub async fn send(
     events: mpsc::UnboundedSender<SendEvent>,
     cancel: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<()> {
-    send_items(device, paths, vec![], local, our_name, platform, health, allowed, pin_tx, events, cancel).await
+    let items = drift_net::send::expand(&paths)?;
+    send_items(device, items, vec![], local, our_name, platform, health, allowed, pin_tx, events, cancel).await
 }
 
 /// `send`, plus links/text.
 pub async fn send_items(
     device: &NearbyDevice,
-    paths: Vec<PathBuf>,
+    items: Vec<SendItem>,
     texts: Vec<drift_core::send::OutgoingText>,
     local: LocalIdentity,
     our_name: &str,
@@ -265,54 +336,32 @@ pub async fn send_items(
     let offer = drift_net::send::default_offer();
     let mut last_err = None;
     for route in &device.routes {
+        let mut slot = None;
         let conn = match route {
             Route::Lan { addr } => match tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(addr)).await {
                 Ok(Ok(sock)) => {
-                    let _ = sock.set_nodelay(true);
-                    drift_net::channel::tune(&sock);
+                    let sock = drift_net::channel::Link::new(sock);
                     drift_net::send::connect(sock, &local, &info, &offer).await
                 }
                 Ok(Err(e)) => Err(e.into()),
                 Err(_) => Err(anyhow::anyhow!("LAN connect timed out")),
             },
-            #[cfg(windows)]
             Route::Bluetooth { mac } | Route::DriftBluetooth { mac } => {
-                use drift_platform_win::bt;
                 let service = if matches!(route, Route::DriftBluetooth { .. }) { DRIFT_BT_SERVICE } else { crate::SERVICE_ID };
-                let mut a = [0u8; 8];
-                a[2..].copy_from_slice(mac);
-                let addr = u64::from_be_bytes(a);
-                let sock = tokio::task::spawn_blocking(move || bt::connect_rfcomm_blocking(addr, ble::name_uuid(service)))
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|r| r);
-                match sock {
-                    Ok(sock) => match bt::bridge(sock) {
-                        Ok(stream) => drift_net::send::connect(stream, &local, &info, &offer).await,
-                        Err(e) => Err(e),
-                    },
+                slot = bt_turn(*mac, &events).await;
+                match connect_bt(*mac, service).await {
+                    Ok(stream) => drift_net::send::connect(stream, &local, &info, &offer).await,
                     Err(e) => Err(e),
-                }
-            }
-            #[cfg(not(windows))]
-            Route::Bluetooth { mac } | Route::DriftBluetooth { mac } => {
-                let service = if matches!(route, Route::DriftBluetooth { .. }) { DRIFT_BT_SERVICE } else { crate::SERVICE_ID };
-                let connector = BT_CONNECTOR.read().unwrap().clone();
-                match connector {
-                    Some(c) => match c(*mac, ble::name_uuid(service)).await {
-                        Ok(stream) => drift_net::send::connect(stream, &local, &info, &offer).await,
-                        Err(e) => Err(e),
-                    },
-                    None => Err(anyhow::anyhow!("Bluetooth sending not implemented on this platform")),
                 }
             }
         };
         match conn {
             Ok(mut c) => {
                 c.peer_drift = device.drift;
+                c.boot_slot = slot;
                 c.bootstrap_lan = matches!(route, Route::Lan { .. });
                 let _ = pin_tx.send((c.pin(), route.clone()));
-                return drift_net::send::run_with(c, &local, paths, texts, platform, health, allowed, events, cancel).await;
+                return drift_net::send::run_items(c, &local, items, texts, platform, health, allowed, events, cancel).await;
             }
             Err(e) => {
                 tracing::warn!(?route, "route failed: {e:#}");

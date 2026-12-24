@@ -22,6 +22,8 @@ pub struct IncomingFile {
     pub name: String,
     pub size: i64,
     pub mime_type: String,
+    /// The folder it came in, as the sender wrote it (not yet checked).
+    pub parent: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +121,7 @@ struct TrustCtx {
 }
 
 pub struct ReceiveSession {
+    drift: crate::drift::Peer,
     trust: Option<TrustCtx>,
     peer_key: Option<crate::trust::PeerKey>,
     state: State,
@@ -166,12 +169,34 @@ fn text_kind(t: Option<i32>) -> TextKind {
 
 impl ReceiveSession {
     pub fn new() -> Self {
-        Self { trust: None, peer_key: None, state: State::Handshaking, bytes: BytesAssembler::default(), files: HashMap::new(), texts: HashMap::new(), remaining: 0 }
+        Self { drift: Default::default(), trust: None, peer_key: None, state: State::Handshaking, bytes: BytesAssembler::default(), files: HashMap::new(), texts: HashMap::new(), remaining: 0 }
     }
 
     /// Drift trust for this connection (see `trust`). Without it the session behaves as before.
     pub fn set_trust(&mut self, key: std::sync::Arc<crate::trust::DeviceKey>, auth: [u8; 32], peer_drift: bool) {
         self.trust = Some(TrustCtx { key, auth, peer_drift });
+    }
+
+    /// The sender is Drift: answer its hello with ours and the connection mode picked here.
+    pub fn set_drift(&mut self, mode: crate::drift::Mode) {
+        self.drift = crate::drift::Peer::new(mode);
+    }
+
+    pub fn drift(&self) -> &crate::drift::Peer {
+        &self.drift
+    }
+
+    /// The caller saved this file: tell the sender, if it understands that.
+    pub fn file_saved(&self, payload_id: i64) -> Vec<Action> {
+        if !self.drift.greeted() {
+            return vec![];
+        }
+        send_sharing(crate::drift::frame(sh::DriftFrame { saved_payload_id: Some(payload_id), ..Default::default() }))
+    }
+
+    /// Tell the sender about Dual mode's second link.
+    pub fn dual(&self, d: sh::DualFrame) -> Vec<Action> {
+        send_sharing(crate::drift::frame(sh::DriftFrame { dual: Some(d), ..Default::default() }))
     }
 
     /// The sender's device key, if it proved one in this session (Drift peers only).
@@ -356,6 +381,12 @@ impl ReceiveSession {
     fn on_sharing_frame(&mut self, data: &[u8]) -> Result<Vec<Action>, SessionError> {
         let frame = sh::Frame::decode(data).map_err(|e| SessionError::Decode(e.to_string()))?;
         let v = frame.v1.unwrap_or_default();
+        if let Some(d) = &v.drift {
+            let first = !self.drift.greeted();
+            self.drift.on_frame(d);
+            let hello = if first && self.drift.greeted() { self.drift.hello() } else { None };
+            return Ok(hello.map(send_sharing).unwrap_or_default());
+        }
         use sh::v1_frame::FrameType as T;
         match T::try_from(v.r#type.unwrap_or(0)).unwrap_or(T::UnknownFrameType) {
             T::PairedKeyEncryption => {
@@ -395,6 +426,7 @@ impl ReceiveSession {
                         name: f.name.clone().unwrap_or_else(|| "file".into()),
                         size: f.size.unwrap_or(0),
                         mime_type: f.mime_type.clone().unwrap_or_default(),
+                        parent: f.parent_folder.clone().filter(|p| !p.is_empty()),
                     })
                     .collect();
                 let texts: Vec<IncomingText> = intro

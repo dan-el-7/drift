@@ -32,12 +32,91 @@ pub async fn read_frame<R: AsyncRead + Unpin + ?Sized>(r: &mut R) -> std::io::Re
     Ok(buf)
 }
 
-/// Big socket buffers for transfer links: the kernel keeps data moving while either side is busy
-/// encrypting or decrypting a chunk (the raw TCP reference used 8 MiB; defaults left ~25% on the table).
-pub fn tune(s: &tokio::net::TcpStream) {
-    let r = socket2::SockRef::from(s);
-    let _ = r.set_send_buffer_size(8 << 20);
-    let _ = r.set_recv_buffer_size(8 << 20);
+/// A transfer link's socket, with buffers that fit the link.
+///
+/// Fast links need big ones: the kernel keeps data moving while either side is busy encrypting or
+/// decrypting a chunk (the raw TCP reference used 8 MiB; defaults left ~25% on the table). On a slow
+/// link the same 8 MiB is up to 30 s of queued file data, and every control frame waits behind it: an
+/// upgrade offer reached the phone after it had given up. So what may queue follows the link.
+pub struct Link {
+    sock: tokio::net::TcpStream,
+    #[cfg(windows)]
+    checked: std::time::Instant,
+}
+
+impl Link {
+    pub fn new(sock: tokio::net::TcpStream) -> Self {
+        let _ = sock.set_nodelay(true);
+        let r = socket2::SockRef::from(&sock);
+        let _ = r.set_recv_buffer_size(8 << 20);
+        #[cfg(not(windows))]
+        let _ = r.set_send_buffer_size(8 << 20);
+        // Linux: at most 1 MiB waiting in the kernel that isn't on the wire yet.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::fd::AsRawFd;
+            let v: libc::c_int = 1 << 20;
+            // SAFETY: a valid socket and a c_int option value.
+            unsafe { libc::setsockopt(sock.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, (&raw const v).cast(), size_of::<libc::c_int>() as libc::socklen_t) };
+        }
+        #[cfg(windows)]
+        let _ = r.set_send_buffer_size(if fixed_buffer() { 8 << 20 } else { MIN_SEND_BUFFER });
+        Self {
+            sock,
+            #[cfg(windows)]
+            checked: std::time::Instant::now(),
+        }
+    }
+
+    /// Windows has no such limit, but knows how much the link can take (the ideal send backlog, from its
+    /// round trip and window): keep the send buffer at a few times that.
+    #[cfg(windows)]
+    fn fit(&mut self) {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::WSAIoctl;
+        const SIO_IDEAL_SEND_BACKLOG_QUERY: u32 = 0x4004_747B; // _IOR('t', 123, ULONG), missing from windows-sys
+        if self.checked.elapsed() < Duration::from_millis(100) || fixed_buffer() {
+            return;
+        }
+        self.checked = std::time::Instant::now();
+        let (mut ideal, mut n) = (0u32, 0u32);
+        // SAFETY: a valid socket; the output buffer is a u32, as this query returns.
+        let r = unsafe {
+            WSAIoctl(self.sock.as_raw_socket() as usize, SIO_IDEAL_SEND_BACKLOG_QUERY, std::ptr::null(), 0, (&raw mut ideal).cast(), 4, &raw mut n, std::ptr::null_mut(), None)
+        };
+        if r == 0 {
+            let _ = socket2::SockRef::from(&self.sock).set_send_buffer_size((ideal as usize * 3).clamp(MIN_SEND_BUFFER, 8 << 20));
+        }
+    }
+}
+
+/// Test builds only: the old fixed 8 MiB, to compare speeds on the same link.
+#[cfg(windows)]
+fn fixed_buffer() -> bool {
+    cfg!(feature = "diag") && std::env::var_os("DRIFT_FIXED_BUFFER").is_some()
+}
+
+#[cfg(windows)]
+const MIN_SEND_BUFFER: usize = 256 * 1024;
+
+impl AsyncRead for Link {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.sock).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Link {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        #[cfg(windows)]
+        self.fit();
+        std::pin::Pin::new(&mut self.sock).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.sock).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.sock).poll_shutdown(cx)
+    }
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin + ?Sized>(w: &mut W, b: &[u8]) -> std::io::Result<()> {
@@ -58,7 +137,17 @@ enum WriteCmd {
 /// shared with bulk data would hold e.g. an upgrade offer behind seconds of
 /// file chunks, and the phone gives up on the upgrade before it arrives.
 #[derive(Clone)]
-pub struct Writer(mpsc::UnboundedSender<WriteCmd>, mpsc::UnboundedSender<WriteCmd>);
+pub struct Writer(mpsc::UnboundedSender<WriteCmd>, mpsc::UnboundedSender<WriteCmd>, std::sync::Arc<std::sync::Mutex<Handovers>>);
+
+/// Handovers finished on each side. SAFE_TO_CLOSE answers the peer's LAST_WRITE, but only once our own
+/// new channel is up: the peer closes the old one on it, so answering early (its intro ack still on the
+/// way to us) lost the old channel before we could announce ours, and its plaintext goodbye failed to
+/// decrypt.
+#[derive(Default)]
+struct Handovers {
+    ours: u32,
+    theirs: u32,
+}
 
 impl Writer {
     /// Normal frame; queued while an upgrade has paused writes.
@@ -77,12 +166,35 @@ impl Writer {
             Err(_) => false,
         }
     }
+    /// Bulk data whose permit is already in hand.
+    pub fn send_permitted(&self, f: nc::OfflineFrame, permit: tokio::sync::OwnedSemaphorePermit) -> bool {
+        self.1.send(WriteCmd::Data(f, permit)).is_ok()
+    }
     /// Must go on the prior channel even while paused (LAST_WRITE / SAFE_TO_CLOSE).
     pub fn send_on_prior(&self, f: nc::OfflineFrame) {
         let _ = self.0.send(WriteCmd::Old(f));
     }
+    /// Our new channel is up: announce it on the old one, and let the peer close that if it was waiting.
+    pub fn hand_over(&self, next: BoxWrite, encrypted: bool) {
+        self.pause_for(next, encrypted);
+        self.send_on_prior(payload::bwu_event(BwuEvent::LastWriteToPriorChannel));
+        let mut h = self.2.lock().unwrap();
+        h.ours += 1;
+        if h.theirs >= h.ours {
+            self.send_on_prior(payload::bwu_event(BwuEvent::SafeToClosePriorChannel));
+        }
+    }
+    fn peer_last_write(&self) {
+        let mut h = self.2.lock().unwrap();
+        h.theirs += 1;
+        if h.theirs <= h.ours {
+            self.send_on_prior(payload::bwu_event(BwuEvent::SafeToClosePriorChannel));
+        } else {
+            tracing::info!("the peer moved to the new link first; finishing our side before it closes the old one");
+        }
+    }
     /// Start queueing normal frames; `next` (encrypted or plaintext) takes over on resume.
-    pub fn pause_for(&self, next: BoxWrite, encrypted: bool) {
+    fn pause_for(&self, next: BoxWrite, encrypted: bool) {
         let _ = self.0.send(WriteCmd::Pause(next, encrypted));
     }
     pub fn resume(&self) {
@@ -282,7 +394,7 @@ pub fn spawn_writer(w: BoxWrite, mut sealer: Sealer) -> (Writer, JoinHandle<()>)
             let _ = w.shutdown().await;
         }
     });
-    (Writer(tx, data_tx), handle)
+    (Writer(tx, data_tx, Default::default()), handle)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -379,7 +491,7 @@ pub fn spawn_reader(
 /// Reply our side of the prior-channel shutdown handshake.
 pub fn on_peer_bwu_shutdown(writer: &Writer, event: BwuEvent) {
     match event {
-        BwuEvent::LastWriteToPriorChannel => writer.send_on_prior(payload::bwu_event(BwuEvent::SafeToClosePriorChannel)),
+        BwuEvent::LastWriteToPriorChannel => writer.peer_last_write(),
         BwuEvent::SafeToClosePriorChannel => writer.resume(),
         _ => {}
     }
@@ -413,8 +525,7 @@ mod tests {
         let (mut frames, switch) = spawn_reader(Box::new(old_r), our_opener, None);
 
         // We begin the upgrade: pause onto the plaintext new channel, LAST_WRITE on old.
-        writer.pause_for(Box::new(new_w), false);
-        writer.send_on_prior(payload::bwu_event(BwuEvent::LastWriteToPriorChannel));
+        writer.hand_over(Box::new(new_w), false);
         switch.switch_to(Box::new(new_r), false);
         writer.send(payload::keep_alive(false, 1)); // queued until SAFE_TO_CLOSE
 
@@ -445,5 +556,32 @@ mod tests {
         write_frame(&mut peer_new, &payload::keep_alive(true, 9).encode_to_vec()).await.unwrap();
         let f = frames.recv().await.unwrap().unwrap();
         assert_eq!(f.v1.unwrap().keep_alive.unwrap().seq_num, Some(9));
+    }
+
+    /// The peer is ready first: its LAST_WRITE must not be answered until our new channel is up too, or
+    /// it closes the old one under us (a real share died that way: "invalid wire type: Varint").
+    #[tokio::test]
+    async fn a_peer_that_is_ready_first_waits_for_us() {
+        let ((our_sealer, our_opener), (mut peer_sealer, mut peer_opener)) = keys();
+        let (ours_old, mut peer_old) = tokio::io::duplex(1 << 16);
+        let (ours_new, _peer_new) = tokio::io::duplex(1 << 16);
+        let (old_r, old_w) = tokio::io::split(ours_old);
+        let (new_r, new_w) = tokio::io::split(ours_new);
+        let (writer, _wh) = spawn_writer(Box::new(old_w), our_sealer);
+        let (mut frames, switch) = spawn_reader(Box::new(old_r), our_opener, None);
+
+        let sealed = peer_sealer.seal(&payload::bwu_event(BwuEvent::LastWriteToPriorChannel).encode_to_vec());
+        write_frame(&mut peer_old, &sealed).await.unwrap();
+        let f = frames.recv().await.unwrap().unwrap();
+        on_peer_bwu_shutdown(&writer, bwu_event(&f).unwrap());
+        let early = tokio::time::timeout(Duration::from_millis(200), read_frame(&mut peer_old)).await;
+        assert!(early.is_err(), "answered before our new channel was up");
+
+        switch.switch_to(Box::new(new_r), true);
+        writer.hand_over(Box::new(new_w), true);
+        for want in [BwuEvent::LastWriteToPriorChannel, BwuEvent::SafeToClosePriorChannel] {
+            let f = nc::OfflineFrame::decode(peer_opener.open(&read_frame(&mut peer_old).await.unwrap()).unwrap().as_slice()).unwrap();
+            assert_eq!(bwu_event(&f), Some(want));
+        }
     }
 }

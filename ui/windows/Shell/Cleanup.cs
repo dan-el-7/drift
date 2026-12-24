@@ -2,7 +2,7 @@ using System.Diagnostics;
 
 namespace Drift.Shell;
 
-/// What uninstalling Drift removes besides its files: the sign-in entry and the firewall rule.
+/// What uninstalling Drift removes besides its files: the sign-in entry, Explorer's "Send with Drift" and the firewall rule.
 /// Runs from Velopack's uninstall hook (it must finish quickly; the rule removal shows one UAC prompt,
 /// only if the rule exists).
 public static class Cleanup
@@ -11,6 +11,7 @@ public static class Cleanup
 
     public static void BeforeUninstall()
     {
+        ExplorerMenu.Set(false);
         try
         {
             using var run = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);

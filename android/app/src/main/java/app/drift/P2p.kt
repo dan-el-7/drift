@@ -72,6 +72,7 @@ object P2p {
                 }
             }
         }
+        var busy = 0
         fun create() {
             val cfg = WifiP2pConfig.Builder()
                 .setNetworkName(ssid)
@@ -81,7 +82,11 @@ object P2p {
                 .build()
             mgr.createGroup(ch, cfg, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() { log("createGroup ok"); waitForGroup(0) }
-                override fun onFailure(r: Int) { log("createGroup failed $r"); serving -= req; reply(null, "couldn't start a Wi-Fi Direct group ($r)") }
+                override fun onFailure(r: Int) {
+                    log("createGroup failed $r")
+                    // BUSY right after another group closed, or while Android is scanning: it passes
+                    if (r == WifiP2pManager.BUSY && busy++ < 3) { main.postDelayed({ create() }, 700); return }
+                    serving -= req; reply(null, "couldn't start a Wi-Fi Direct group ($r)") }
             })
         }
         // ours already up (another transfer)? share it; anything else in the way goes first

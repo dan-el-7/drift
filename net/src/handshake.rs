@@ -25,6 +25,8 @@ pub struct LocalIdentity {
     pub wifi_direct_device_name: Option<String>,
     /// OS we report to the phone in our ConnectionResponse.
     pub os: drift_core::proto::connections::os_info::OsType,
+    /// The connection mode for this share; None: the one picked in Settings.
+    pub mode: Option<drift_core::drift::Mode>,
 }
 
 impl LocalIdentity {

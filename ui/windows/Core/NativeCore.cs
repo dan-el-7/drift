@@ -39,10 +39,11 @@ public sealed unsafe partial class NativeCore : ICore
 
     private static byte[] Z(string s) => Encoding.UTF8.GetBytes(s + "\0");
 
-    public void Start(string deviceName, string downloadDir)
+    public void SetMode(string mode) => Command(new { c = "settings", mode });
+    public void Start(string deviceName, string downloadDir, string mode = "direct")
     {
         _self = GCHandle.Alloc(this);
-        var cfg = Z(JsonSerializer.Serialize(new { device_name = deviceName, download_dir = downloadDir }));
+        var cfg = Z(JsonSerializer.Serialize(new { device_name = deviceName, download_dir = downloadDir, version = Shell.Updates.Version ?? "dev", mode }));
         fixed (byte* p = cfg) _handle = drift_start(p, &OnEvent, GCHandle.ToIntPtr(_self));
         if (_handle == 0) Event?.Invoke(new CoreEvent { T = "warning", Text = "Drift's engine failed to start." });
     }
@@ -59,7 +60,7 @@ public sealed unsafe partial class NativeCore : ICore
     public void Send(string deviceId, IReadOnlyList<string> paths, IReadOnlyList<(string kind, string body)>? texts = null) =>
         Command(new { c = "send", device = deviceId, paths, texts = (texts ?? []).Select(t => new { t.kind, t.body }).ToArray() });
     public void Cancel(ulong share) => Command(new { c = "cancel", share });
-    public void SetVisible(bool everyone) => Command(new { c = "visibility", everyone });
+    public void SetVisible(bool everyone, bool trusted = false) => Command(new { c = "visibility", everyone, trusted });
     public void Trust(ulong share) => Command(new { c = "trust", share });
     public void Untrust(string id) => Command(new { c = "untrust", id });
     public void Configure(string deviceName, string downloadDir) => Command(new { c = "settings", device_name = deviceName, download_dir = downloadDir });

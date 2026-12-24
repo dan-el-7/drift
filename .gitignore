@@ -7,3 +7,5 @@ dist/
 *.log
 local.properties
 design/icon/preview.png
+# release.ps1 and the Android build when the repo path has no apostrophe
+/drift-build/

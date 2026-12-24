@@ -16,3 +16,7 @@ tracing = "0.1.44"
 [target."cfg(windows)".dependencies]
 drift-platform-win = { version = "0.1.0", path = "../platform-win" }
 windows = { version = "0.62", features = ["Networking_Sockets"] }
+
+[features]
+# test-only switches (DRIFT_NO_MDNS)
+diag = ["drift-net/diag"]

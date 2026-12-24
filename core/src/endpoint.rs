@@ -50,7 +50,8 @@ pub fn mdns_instance_name(endpoint_id: &[u8; 4]) -> String {
 /// Drift's tag in the 16 metadata bytes (random salt + key to stock Quick Share in Everyone mode, which
 /// it doesn't interpret), then our protocol version. Lets each side tell Drift from stock Quick Share.
 const DRIFT_TAG: [u8; 3] = [0xD7, 0x1F, 0x7A];
-pub const DRIFT_PROTOCOL: u8 = 1;
+/// 2: says hello with its connection mode at the start of a session (`drift::Mode`).
+pub const DRIFT_PROTOCOL: u8 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndpointInfo {

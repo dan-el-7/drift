@@ -27,7 +27,7 @@ import java.io.File
 
 enum class TState { Request, Waiting, Xfer, Done, Failed, Declined, Cancelled }
 
-data class FileItem(val name: String, val size: Long)
+data class FileItem(val name: String, val size: Long, val folder: String? = null)
 data class Device(val id: String, val name: String, val kind: String, val drift: Boolean = false)
 data class TrustedDevice(val id: String, val name: String, val auto: Boolean)
 data class Notice(val title: String, val detail: String?, val lasting: Boolean = false, val action: Pair<String, () -> Unit>? = null)
@@ -53,6 +53,33 @@ class Transfer(
     var medium by mutableStateOf<String?>(null)
     var text by mutableStateOf<String?>(null)
     var error by mutableStateOf<String?>(null)
+    /** The connection mode both sides follow ([Mode.id]). */
+    var mode: String? = null
+    /** Waiting for another send to the same device to get off Bluetooth. */
+    var queued by mutableStateOf(false)
+    /** Position -> "sent" (left this phone) or "saved" (arrived), as the core reports each file. */
+    val fileStates = androidx.compose.runtime.mutableStateMapOf<Int, String>()
+    /** The opened files behind [files], same order; null when a folder is among them. */
+    var sources: List<Uri>? = null
+
+    fun end(i: Int) = when {
+        state == TState.Done || fileStates[i] == "saved" -> FileEnd.Arrived
+        // a Drift device confirms every file it saves, so there "sent" alone isn't enough
+        fileStates[i] == "sent" && !confirms -> FileEnd.Sent
+        else -> FileEnd.Missing
+    }
+    private val confirms get() = fileStates.values.any { it == "saved" }
+
+    /** What to send again: just the files that didn't arrive, when we know which ones. */
+    fun again(): Outbox? {
+        val box = sent ?: return null
+        val src = sources?.takeIf { it.size == files.size } ?: return box
+        val left = src.filterIndexed { i, _ -> end(i) != FileEnd.Arrived }
+        return if (left.isEmpty() || left.size == src.size) box else box.copy(uris = left, text = null)
+    }
+
+    /** The folder everything is in, if it's one folder. */
+    private val folder: String? = files.firstOrNull()?.folder?.substringBefore('/')?.takeIf { top -> files.all { it.folder?.substringBefore('/') == top } }
     /** Outgoing: what was sent, so a failed send can be tried again without finding it again. */
     var sent: Outbox? = null
     /** When it started moving, and whether we've said it's stuck on Bluetooth. */
@@ -66,10 +93,11 @@ class Transfer(
     val progress get() = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
 
     /** The title inside a sentence ("wants to share a link"); file names keep their case. */
-    val phrase: String get() = if (files.size == 1) title else title.replaceFirstChar { it.lowercase() }
+    val phrase: String get() = if (files.size == 1 || folder != null) title else title.replaceFirstChar { it.lowercase() }
 
     val title: String
         get() = when {
+            folder != null -> folder
             files.size == 1 -> files[0].name
             files.size > 1 -> "${files.size} files"
             textKind == "url" -> "A link"
@@ -78,7 +106,14 @@ class Transfer(
         }
 }
 
-enum class Visibility { TenMinutes, Always, Hidden }
+enum class Visibility { TenMinutes, Always, Trusted, Hidden }
+
+/** How transfers travel (Settings > Connection). When two devices differ, both use the safer one. */
+enum class Mode(val id: String, val label: String, val note: String) {
+    Direct("direct", "Direct", "Device to device"),
+    Dual("dual", "Dual", "Direct and Wi-Fi at once"),
+    WifiOnly("wifi", "Wi-Fi only", "Through your router"),
+}
 
 /** App state + the core. One per process; the UI observes it (Compose state, main thread only). */
 object Drift {
@@ -109,6 +144,8 @@ object Drift {
     /** Ink (default), Monolith or Field, as on the desktop. */
     var look by mutableStateOf(Look.Ink)
         private set
+    var mode by mutableStateOf(Mode.Direct)
+        private set
     private val prefs get() = app.getSharedPreferences("drift", Context.MODE_PRIVATE)
 
     val visible get() = visibility != Visibility.Hidden
@@ -123,9 +160,11 @@ object Drift {
         name = prefs.getString("name", null)?.takeIf { it.isNotBlank() } ?: systemName()
         linkDetails = prefs.getBoolean("link_details", false)
         look = runCatching { Look.valueOf(prefs.getString("look", null) ?: "Ink") }.getOrDefault(Look.Ink)
+        mode = Mode.entries.firstOrNull { it.id == prefs.getString("mode", null) } ?: Mode.Direct
         // keep the picked folder only while we still hold its permission
         saveTree = prefs.getString("save_tree", null)?.let(Uri::parse)
             ?.takeIf { u -> app.contentResolver.persistedUriPermissions.any { it.uri == u && it.isWritePermission } }
+        History.load(app)
         val c = Core { e -> main.post { onEvent(e) } }
         core = c
         checkForUpdate()
@@ -136,9 +175,13 @@ object Drift {
             .put("device_name", name)
             .put("download_dir", downloadDir.absolutePath)
             .put("data_dir", app.filesDir.absolutePath)
+            .put("mode", mode.id)
+            .put("version", runCatching { app.packageManager.getPackageInfo(app.packageName, 0).versionName }.getOrNull())
         DeviceKey.secretHex(app)?.let { cfg.put("device_secret", it) }
         started = c.start(cfg)
-        if (started) show(if (prefs.getBoolean("always_visible", false)) Visibility.Always else Visibility.TenMinutes)
+        if (started) show(
+            prefs.getString("visibility", null)?.let { runCatching { Visibility.valueOf(it) }.getOrNull() }
+                ?: if (prefs.getBoolean("always_visible", false)) Visibility.Always else Visibility.TenMinutes)
         else notice = Notice("Drift couldn't start", "Restart the app.", lasting = true)
     }
 
@@ -157,6 +200,13 @@ object Drift {
     fun useLook(l: Look) {
         look = l
         prefs.edit().putString("look", l.name).apply()
+    }
+
+    /** From the next transfer on. */
+    fun useMode(m: Mode) {
+        mode = m
+        prefs.edit().putString("mode", m.id).apply()
+        cmd("settings", "mode" to m.id)
     }
 
     fun showLinkDetails(on: Boolean) {
@@ -197,20 +247,35 @@ object Drift {
      * then moves there through the storage framework. One local copy; a file handle from Kotlin would
      * avoid it (later).
      */
-    private fun moveToTree(tree: Uri, path: String, done: (Uri?) -> Unit) = Thread {
+    private fun moveToTree(tree: Uri, path: String, done: (Uri?) -> Unit) = mover.execute {
         val r = runCatching {
             val f = File(path)
             val cr = app.contentResolver
-            val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+            var parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+            // a file from a folder keeps its place in it
+            val inside = f.parentFile?.relativeToOrNull(downloadDir)?.invariantSeparatorsPath.orEmpty().split('/').filter { it.isNotEmpty() && it != ".." }
+            var at = tree.toString()
+            for (d in inside) {
+                at += "/$d"
+                parent = treeDirs.getOrPut(at) { DocumentsContract.createDocument(cr, parent, DocumentsContract.Document.MIME_TYPE_DIR, d) ?: error("couldn't create $d") }
+            }
             val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase()) ?: "application/octet-stream"
             val doc = DocumentsContract.createDocument(cr, parent, mime, f.name) ?: error("couldn't create ${f.name}")
             cr.openOutputStream(doc)!!.use { out -> f.inputStream().use { it.copyTo(out, 1 shl 20) } }
             f.delete()
+            // the emptied folders in Download/Drift go too (delete() leaves one that still has files)
+            var dir = f.parentFile
+            while (dir != null && dir != downloadDir && dir.startsWith(downloadDir) && dir.delete()) dir = dir.parentFile
             doc
         }
         r.exceptionOrNull()?.let { android.util.Log.w("Drift", "move to picked folder failed; kept in Download/Drift", it) }
         main.post { done(r.getOrNull()) }
-    }.start()
+    }
+
+    /** One at a time: two files of one folder must not both create it. */
+    private val mover = java.util.concurrent.Executors.newSingleThreadExecutor()
+    /** Folders made in the picked folder by the shares still arriving. */
+    private val treeDirs = java.util.concurrent.ConcurrentHashMap<String, Uri>()
 
     private fun cmd(c: String, vararg kv: Pair<String, Any?>) {
         val o = JSONObject().put("c", c)
@@ -220,17 +285,19 @@ object Drift {
 
     // ---------------------------------------------------------------- visibility
 
-    private val hide = Runnable { show(Visibility.Hidden) }
+    // the 10 minutes are over: back to trusted devices only, if that's what was chosen before the tile
+    private val hide = Runnable { show(if (prefs.getString("visibility", null) == Visibility.Trusted.name) Visibility.Trusted else Visibility.Hidden) }
 
-    fun show(v: Visibility) {
+    /** [remember]: also how Drift starts next time (not when the tile makes it visible for a while). */
+    fun show(v: Visibility, remember: Boolean = true) {
         visibility = v
-        if (v != Visibility.Hidden) prefs.edit().putBoolean("always_visible", v == Visibility.Always).apply()
+        if (remember && v != Visibility.Hidden) prefs.edit().putString("visibility", v.name).apply()
         main.removeCallbacks(hide)
         if (v == Visibility.TenMinutes) {
             visibleUntil = System.currentTimeMillis() + 10 * 60_000
             main.postDelayed(hide, 10 * 60_000)
         } else visibleUntil = 0
-        cmd("visibility", "everyone" to (v != Visibility.Hidden))
+        cmd("visibility", "everyone" to (v == Visibility.TenMinutes || v == Visibility.Always), "trusted" to (v == Visibility.Trusted))
         VisibleService.visibilityChanged()
     }
 
@@ -305,6 +372,14 @@ object Drift {
         if (t.medium != null && t.medium != "bluetooth") return
         val now = System.currentTimeMillis()
         if (t.movingSince == 0L) { t.movingSince = now; return }
+        if (t.mode == Mode.WifiOnly.id && now - t.movingSince >= 6_000) {
+            // Wi-Fi only, and the network doesn't connect the two: no direct link is coming
+            t.warnedSlow = true
+            notice = if (mode == Mode.WifiOnly) Notice("Wi-Fi only can't connect here", "This network blocks it, so this one is on Bluetooth.",
+                lasting = true, action = "Use Direct" to { notice = null; useMode(Mode.Direct) })
+            else Notice("Going over Bluetooth", "${t.peer} is on Wi-Fi only, and this network blocks it.", lasting = true)
+            return
+        }
         if (now - t.movingSince < 35_000) return // a first Wi-Fi Direct link waits on a tap here
         t.warnedSlow = true
         val wifi = app.getSystemService(WifiManager::class.java)
@@ -359,15 +434,21 @@ object Drift {
 
     /**
      * Settings > Log: hand the core's log to the share sheet (email, chat, Drive...), so people can
-     * report a problem without adb. It's a copy: the core keeps writing its own. The log restarts
-     * when Drift does, so this is the session that just happened.
+     * report a problem without adb. It's a copy: the core keeps writing its own.
      */
     fun shareLog(ctx: Context) {
         runCatching {
-            val src = File(app.filesDir, "core.log")
             val dir = File(app.cacheDir, "logs").apply { mkdirs() }
             val out = File(dir, "drift-phone.log")
-            src.copyTo(out, overwrite = true)
+            // the sessions before this one too: people often reopen Drift before reporting a problem
+            out.outputStream().use { o ->
+                for (n in listOf("core.3.log", "core.2.log", "core.1.log", "core.log")) {
+                    val f = File(app.filesDir, n)
+                    if (!f.exists()) continue
+                    o.write("===== ${if (n == "core.log") "this session" else "earlier session"}\n".toByteArray())
+                    f.inputStream().use { it.copyTo(o) }
+                }
+            }
             val uri = androidx.core.content.FileProvider.getUriForFile(ctx, "app.drift.logs", out)
             val send = Intent(Intent.ACTION_SEND)
                 .setType("text/plain")
@@ -404,38 +485,88 @@ object Drift {
         val pending = PendingSend(box)
         pendingSends.addLast(pending)
         VisibleService.transferChanged()
-        val dir = File(app.cacheDir, "send/${System.nanoTime()}").apply { mkdirs() }
-        val paths = JSONArray()
-        for (uri in box.uris) {
-            val pfd = runCatching { app.contentResolver.openFileDescriptor(uri, "r") }.getOrNull() ?: continue
-            pending.fds += pfd
-            // the name comes from the other app: keep it a plain file name inside our folder
-            var name = (displayName(uri) ?: "file").replace('/', '_').replace('\\', '_').takeUnless { it == "." || it == ".." || it.isBlank() } ?: "file"
-            var link = File(dir, name)
-            var n = 1
-            while (link.exists()) link = File(dir, "${name.substringBeforeLast('.')} (${n++}).${name.substringAfterLast('.', "")}".trimEnd('.'))
-            runCatching { Os.symlink("/proc/self/fd/${pfd.fd}", link.absolutePath) }.onSuccess { paths.put(link.absolutePath) }
+        if (box.folders.isNotEmpty()) notice = Notice("Reading the folder…", "The send starts in a moment.")
+        // off the main thread (a folder can hold thousands of files), one send after another so they
+        // reach the core in the order of [pendingSends]
+        opener.execute {
+            val dir = File(app.cacheDir, "send/${System.nanoTime()}").apply { mkdirs() }
+            pending.dir = dir
+            val paths = JSONArray()
+            var tooMany = false
+            fun link(uri: Uri, rawName: String?, into: File): File? {
+                val pfd = runCatching { app.contentResolver.openFileDescriptor(uri, "r") }.getOrNull() ?: return null
+                pending.fds += pfd
+                val name = plainName(rawName, "file")
+                var link = File(into, name)
+                var n = 1
+                while (link.exists()) link = File(into, "${name.substringBeforeLast('.')} (${n++}).${name.substringAfterLast('.', "")}".trimEnd('.'))
+                return link.takeIf { runCatching { Os.symlink("/proc/self/fd/${pfd.fd}", it.absolutePath) }.isSuccess }
+            }
+            val opened = mutableListOf<Uri>()
+            for (uri in box.uris) link(uri, displayName(uri), dir)?.let { paths.put(it.absolutePath); opened += uri }
+            // a folder is rebuilt here as links; the core walks it like any other
+            fun walk(tree: Uri, id: String, into: File) {
+                into.mkdirs()
+                val kids = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id)
+                val cols = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val found = mutableListOf<Triple<String, String?, String?>>()
+                runCatching { app.contentResolver.query(kids, cols, null, null, null)?.use { c -> while (c.moveToNext()) found += Triple(c.getString(0), c.getString(1), c.getString(2)) } }
+                for ((kid, name, mime) in found) {
+                    if (pending.fds.size >= MAX_FILES) { tooMany = true; return }
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) walk(tree, kid, File(into, plainName(name, "folder")))
+                    else link(DocumentsContract.buildDocumentUriUsingTree(tree, kid), name, into)
+                }
+            }
+            for (tree in box.folders) {
+                var into = File(dir, folderName(tree))
+                var n = 1
+                while (into.exists()) into = File(dir, "${folderName(tree)} (${n++})")
+                walk(tree, DocumentsContract.getTreeDocumentId(tree), into)
+                paths.put(into.absolutePath)
+            }
+            val texts = JSONArray()
+            val kind = box.text?.let { if (it.startsWith("http://") || it.startsWith("https://")) "url" else "text" }
+            box.text?.let { texts.put(JSONObject().put("kind", kind).put("body", it)) }
+            main.post {
+                pending.texts = texts.length()
+                pending.kind = kind
+                pending.sources = opened.takeIf { box.folders.isEmpty() }
+                if (tooMany || (pending.fds.isEmpty() && texts.length() == 0)) {
+                    // nothing we could open: don't send an empty share and call it done
+                    pendingSends.remove(pending)
+                    pending.release()
+                    VisibleService.transferChanged()
+                    notice = when {
+                        tooMany -> Notice("That folder has too many files", "Drift can send up to $MAX_FILES at once. Send it in parts, or zip it.", lasting = true)
+                        box.folders.isNotEmpty() -> Notice("Nothing to send", "There are no files Drift can read in that folder.")
+                        else -> Notice("Couldn't read ${if (box.uris.size == 1) "the file" else "those files"}", "The app that shared it didn't let Drift open it. Try sharing again, or pick it with Send.")
+                    }
+                    return@post
+                }
+                cmd("send", "device" to device.id, "paths" to paths, "texts" to texts)
+            }
         }
-        val texts = JSONArray()
-        box.text?.let { texts.put(JSONObject().put("kind", if (it.startsWith("http://") || it.startsWith("https://")) "url" else "text").put("body", it)) }
-        pending.texts = texts.length()
-        pending.kind = box.text?.let { if (it.startsWith("http://") || it.startsWith("https://")) "url" else "text" }
-        pending.dir = dir
-        if (paths.length() == 0 && texts.length() == 0) {
-            // nothing we could open: don't send an empty share and call it done
-            pendingSends.remove(pending)
-            pending.release()
-            VisibleService.transferChanged()
-            notice = Notice("Couldn't read ${if (box.uris.size == 1) "the file" else "those files"}", "The app that shared it didn't let Drift open it. Try sharing again, or pick it with Send.")
-            return
-        }
-        cmd("send", "device" to device.id, "paths" to paths, "texts" to texts)
+    }
+
+    /** Every file being sent stays open; Android allows an app 32768. */
+    private const val MAX_FILES = 20_000
+    private val opener = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    /** The name comes from another app: keep it a plain name inside our folder. */
+    private fun plainName(raw: String?, fallback: String) =
+        (raw ?: fallback).replace('/', '_').replace('\\', '_').takeUnless { it == "." || it == ".." || it.isBlank() } ?: fallback
+
+    fun folderName(tree: Uri): String {
+        val id = runCatching { DocumentsContract.getTreeDocumentId(tree) }.getOrNull() ?: return "Folder"
+        val name = displayName(DocumentsContract.buildDocumentUriUsingTree(tree, id)) ?: id.substringAfterLast(':').substringAfterLast('/')
+        return plainName(name, "Folder")
     }
 
     /** A send handed to the core, until it shows up as a transfer. Each keeps its own descriptors, closed
      *  when that send ends (one shared list closed every send's files when any one ended). */
     private class PendingSend(val box: Outbox) {
         val fds = mutableListOf<ParcelFileDescriptor>()
+        var sources: List<Uri>? = null
         var texts = 0
         var kind: String? = null
         var dir: File? = null
@@ -456,6 +587,8 @@ object Drift {
     fun outboxTitle(): String {
         val box = outbox ?: return ""
         return when {
+            box.folders.size == 1 && box.uris.isEmpty() -> folderName(box.folders[0])
+            box.folders.isNotEmpty() -> box.label
             box.uris.size == 1 -> displayName(box.uris[0]) ?: "1 file"
             box.uris.size > 1 -> "${box.uris.size} files"
             box.text != null && (box.text.startsWith("http://") || box.text.startsWith("https://")) -> "a link"
@@ -487,7 +620,17 @@ object Drift {
             "wifi_leave" -> Wifi.leave(app, e.getLong("req"))
             "p2p_host" -> {
                 val req = e.getLong("req")
-                P2p.serve(app, req) { c, err ->
+                if (app.getSystemService(WifiManager::class.java)?.isWifiEnabled == false) {
+                    // no direct link without Wi-Fi: say so now, not after a minute on Bluetooth
+                    cmd("p2p_hosted", "req" to req, "error" to "Wi-Fi is off")
+                    transfers.filter { it.state == TState.Waiting || it.state == TState.Xfer }.forEach { it.warnedSlow = true }
+                    notice = Notice("Wi-Fi is off", "This will go over Bluetooth, which is slow. For a direct link, turn Wi-Fi on, then cancel and send again.",
+                        lasting = true, action = "Turn on" to {
+                            notice = null
+                            runCatching { app.startActivity(Intent(Settings.Panel.ACTION_WIFI).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                            Unit
+                        })
+                } else P2p.serve(app, req) { c, err ->
                     cmd("p2p_hosted", "req" to req, "ssid" to c?.ssid, "password" to c?.password,
                         "device_name" to c?.deviceName, "frequency" to c?.frequency, "error" to err)
                 }
@@ -517,7 +660,7 @@ object Drift {
             }
             "device_lost" -> devices.removeAll { it.id == e.optString("id") }
             "incoming" -> {
-                val files = e.optJSONArray("files").items { FileItem(it.optString("name"), it.optLong("size")) }
+                val files = e.optJSONArray("files").items { fileItem(it) }
                 val t = Transfer(
                     share, true, e.optString("from", "A device"), files, e.optString("pin").ifEmpty { null },
                     drift = e.optBoolean("drift"), trusted = e.optBoolean("trusted"),
@@ -532,16 +675,20 @@ object Drift {
                 val t = find(share) ?: run {
                     val p = pendingSends.removeFirstOrNull()
                     if (p != null) sendsByShare[share] = p
-                    Transfer(share, false, e.optString("name"), e.optJSONArray("files").items { FileItem(it.optString("name"), it.optLong("size")) }, null, texts = p?.texts ?: 0, textKind = p?.kind).also {
+                    Transfer(share, false, e.optString("name"), e.optJSONArray("files").items { fileItem(it) }, null, texts = p?.texts ?: 0, textKind = p?.kind).also {
                         it.state = TState.Waiting
                         it.sent = p?.box
+                        it.sources = p?.sources
                         transfers.add(0, it)
                     }
                 }
                 e.optString("pin").ifEmpty { null }?.let { t.pin = it }
+                t.queued = e.optBoolean("queued")
+                t.fileStates.clear() // starting (again): nothing has arrived on this link yet
                 VisibleService.transferChanged()
             }
             "accepted" -> find(share)?.let { it.state = TState.Xfer; VisibleService.transferChanged() }
+            "mode" -> find(share)?.mode = e.optString("mode")
             "medium" -> find(share)?.medium = e.optString("medium")
             "progress" -> find(share)?.let {
                 it.done = e.optLong("done"); it.total = maxOf(it.total, e.optLong("total")); it.bps = e.optDouble("bps", 0.0).toFloat()
@@ -550,11 +697,16 @@ object Drift {
                 checkSlowLink(it)
                 VisibleService.transferChanged(progressOnly = true)
             }
+            "file" -> find(share)?.let { t ->
+                val i = e.optInt("index")
+                if (t.fileStates[i] != "saved") t.fileStates[i] = e.optString("state")
+            }
             "text" -> find(share)?.text = e.optString("text")
             "saved" -> {
                 val path = e.optString("path")
                 val t = find(share)
                 t?.saved?.add(path)
+                t?.fileStates?.set(e.optInt("index"), "saved")
                 // show it in Files / Downloads, and get a content URI to open it with
                 val tree = saveTree
                 if (tree != null) {
@@ -586,6 +738,8 @@ object Drift {
                 }
                 if (t.state == TState.Done) t.done = t.total
                 t.error = e.optString("error").ifEmpty { null }
+                History.add(t)
+                treeDirs.clear() // the next share makes its own folders
                 Notices.remove(app, t.share)
                 if (!t.incoming) sendsByShare.remove(t.share)?.release()
                 VisibleService.transferChanged()
@@ -594,14 +748,20 @@ object Drift {
         }
     }
 
+    private fun fileItem(o: JSONObject) = FileItem(o.optString("name"), o.optLong("size"), if (o.isNull("folder")) null else o.optString("folder").ifEmpty { null })
+
     private fun <T> JSONArray?.items(f: (JSONObject) -> T): List<T> =
         if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it)?.let(f) }
 }
 
 /** Files and/or text to send, waiting for a device. */
-data class Outbox(val uris: List<Uri>, val text: String?) {
+data class Outbox(val uris: List<Uri>, val text: String?, val folders: List<Uri> = emptyList()) {
     val label: String
         get() = when {
+            folders.isNotEmpty() -> listOfNotNull(
+                if (folders.size == 1) "1 folder" else "${folders.size} folders",
+                when (uris.size) { 0 -> null; 1 -> "1 file"; else -> "${uris.size} files" },
+            ).joinToString(" and ")
             uris.size == 1 -> "1 file"
             uris.size > 1 -> "${uris.size} files"
             text != null && (text.startsWith("http://") || text.startsWith("https://")) -> "A link"

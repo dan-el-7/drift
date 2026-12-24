@@ -24,8 +24,11 @@ cargo build -p drift-ffi --release
 if ($LASTEXITCODE) { throw "cargo build failed" }
 
 Write-Host "app: publish (self-contained, win-x64)"
-# Outside the repo: MSBuild's publish copy breaks on an apostrophe in the path.
-$pub = Join-Path ([IO.Path]::GetTempPath()) "drift-publish"
+# MSBuild's publish copy breaks on an apostrophe in the path: use the nearest folder above without one
+# (the repo itself, normally), like the Android build does.
+$base = $root
+while ($base.Contains("'")) { $base = Split-Path $base }
+$pub = Join-Path $base "drift-build\publish"
 if (Test-Path $pub) { Remove-Item $pub -Recurse -Force }
 dotnet publish ui\windows\Drift.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained -p:Version=$Version -p:PathMap="$root=." -o $pub
 if ($LASTEXITCODE) { throw "dotnet publish failed" }

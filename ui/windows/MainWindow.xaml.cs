@@ -58,8 +58,12 @@ public sealed partial class MainWindow : Window
         public double P => Total > 0 ? Math.Clamp((double)Done / Total, 0, 1) : 0;
         public long Size => Total > 0 ? Total : Files.Sum(f => f.Size);
         private string TextNoun => TextKind switch { "url" => "a link", "phone" => "a phone number", "address" => "an address", _ => "some text" };
+        /// The folder everything is in, if one folder was sent.
+        public string? Folder => Files.Length > 0 && Files[0].Folder?.Split('/')[0] is { Length: > 0 } top && Files.All(f => f.Folder?.Split('/')[0] == top) ? top : null;
+        public string? Mode;       // the connection mode both sides follow
+        public bool Queued;        // waits for another send to the same device
         public string Title => Files.Length == 0 && Texts > 0 ? char.ToUpper(TextNoun[0]) + TextNoun[1..]
-            : (Files.Length == 1 ? Files[0].Name : Files.Length > 1 ? $"{Files.Length} files" : "Files") + (Texts > 0 ? $" and {TextNoun}" : "");
+            : (Folder is { } dir ? dir : Files.Length == 1 ? Files[0].Name : Files.Length > 1 ? $"{Files.Length} files" : "Files") + (Texts > 0 ? $" and {TextNoun}" : "");
         public bool TextOnly => Files.Length == 0 && Texts > 0;
         public bool Active => State is TState.Connecting or TState.Request or TState.Waiting or TState.Xfer;
     }
@@ -71,6 +75,12 @@ public sealed partial class MainWindow : Window
         public bool Details { get; set; }
         /// Visible to everyone nearby all the time (a tray app that can always receive).
         public bool AlwaysVisible { get; set; }
+        /// Visible to trusted Drift devices only.
+        public bool TrustedOnly { get; set; }
+        /// How transfers travel: direct | dual | wifi (ModePicker).
+        public string Mode { get; set; } = "direct";
+        /// "Send with Drift" in Explorer's right-click menu.
+        public bool ExplorerMenu { get; set; } = true;
         /// Start Drift when you sign in to Windows.
         public bool OpenAtSignIn { get; set; }
         public bool KeepInTray { get; set; } = true;
@@ -145,8 +155,10 @@ public sealed partial class MainWindow : Window
             _notices?.Dispose();
             _core.Dispose();
         };
-        _core.Start(_s.Name, _s.Folder); // the name phones show
-        _core.SetVisible(_everyone);     // the app opens visible for 10 minutes
+        _core.Start(_s.Name, _s.Folder, _s.Mode); // the name phones show
+        ApplyVisibility();               // the app opens visible for 10 minutes, unless set otherwise
+        // only the installed app: a dev build would point the menu at itself
+        if (Shell.Updates.Version != null && !IsPackaged) Shell.ExplorerMenu.Set(_s.ExplorerMenu);
         Go(Route.Home);
         window.Changed += OnAppWindowChanged;
         Activated += OnWindowActivated;
@@ -158,10 +170,18 @@ public sealed partial class MainWindow : Window
         if (Environment.GetCommandLineArgs().Contains("--link") && _core is MockCore lm) Once(1000, () => lm.SimulateIncoming(3));
         // Dev: `--drift` has a mock Drift device send at 1 s and again at 9 s (trust flow).
         if (Environment.GetCommandLineArgs().Contains("--drift") && _core is MockCore dm) { Once(1000, dm.SimulateDrift); Once(9000, dm.SimulateDrift); }
-        // Dev: `--send <file>...` goes straight to choosing a device (for testing without a picker).
-        var args = Environment.GetCommandLineArgs();
-        var si = Array.IndexOf(args, "--send");
-        if (si >= 0) ChooseDevice(args.Skip(si + 1).TakeWhile(a => !a.StartsWith("--")).ToList());
+    }
+
+    private long _fromExplorerAt = -10_000;
+
+    /// Files or folders picked in Explorer: show Drift and choose a device. A big selection can come in
+    /// two bursts, so what follows shortly joins the first.
+    public void SendFromExplorer(List<string> paths)
+    {
+        var add = _clock.ElapsedMilliseconds - _fromExplorerAt < 3000;
+        _fromExplorerAt = _clock.ElapsedMilliseconds;
+        Summon();
+        ChooseDevice(paths, add);
     }
 
     private static KeyboardAccelerator Accel(VirtualKey k, VirtualKeyModifiers mods, Action a)
@@ -247,8 +267,8 @@ public sealed partial class MainWindow : Window
             case "waiting":
             {
                 // Our send got through to the phone: it now shows the same code.
-                var t = _transfers.FirstOrDefault(t => !t.Incoming && t.Share == 0 && t.State == TState.Connecting)
-                        ?? Find(e.Share);
+                // a share we know; else the oldest send still without an id
+                var t = Find(e.Share) ?? _transfers.LastOrDefault(t => !t.Incoming && t.Share == 0 && t.State == TState.Connecting);
                 if (t == null && _cancelledBeforeId > 0)
                 {
                     // the send the user cancelled before it had an id: stop it now, show nothing
@@ -258,7 +278,7 @@ public sealed partial class MainWindow : Window
                     break;
                 }
                 if (t == null) { t = new Transfer { Incoming = false }; _transfers.Insert(0, t); }
-                t.Share = e.Share; t.Pin = e.Pin; t.State = TState.Waiting;
+                t.Share = e.Share; t.Pin = e.Pin; t.State = TState.Waiting; t.Queued = e.Queued;
                 if (e.Name != null) t.Peer = e.Name;
                 if (e.Files is { Length: > 0 }) t.Files = e.Files;
                 if (_focus == t && _route == Route.Waiting) Go(Route.Waiting, t);
@@ -269,6 +289,9 @@ public sealed partial class MainWindow : Window
                 t.State = TState.Xfer;
                 if (_focus == t && _route is Route.Waiting or Route.Request) Go(Route.Transfer, t);
                 else RenderDock();
+                break;
+            case "mode" when Find(e.Share) is { } t:
+                t.Mode = e.Mode;
                 break;
             case "medium" when Find(e.Share) is { } t:
                 t.Medium = e.Medium ?? t.Medium;
@@ -283,7 +306,9 @@ public sealed partial class MainWindow : Window
                 t.TextKind = e.TextKind ?? t.TextKind;
                 break;
             case "saved" when Find(e.Share) is { } t:
-                t.SavedPath = e.Path;
+                // a folder opens as a whole, not its last file
+                t.SavedPath = t.Folder != null && e.Path != null && System.IO.Path.GetRelativePath(_s.Folder, e.Path) is var rel && !rel.StartsWith("..") && !System.IO.Path.IsPathRooted(rel)
+                    ? System.IO.Path.Combine(_s.Folder, rel.Split(System.IO.Path.DirectorySeparatorChar)[0]) : e.Path;
                 break;
             case "done":
             {
@@ -463,6 +488,7 @@ public sealed partial class MainWindow : Window
 
     // =========================================================================== footer
 
+    private SendPill? _send; // home's button, kept between visits
     private void RenderFooter(bool fresh)
     {
         var t = _focus;
@@ -471,23 +497,23 @@ public sealed partial class MainWindow : Window
         switch (_route)
         {
             case Route.Home:
-                h = _everyone ? $"Visible as {_s.Name}" : "Hidden";
-                p = !_everyone ? "Only you can send from here · drop or paste to send"
+                h = _everyone ? $"Visible as {_s.Name}" : _s.TrustedOnly ? "Visible to trusted devices" : "Hidden";
+                p = !_everyone && _s.TrustedOnly ? "Others can't see this PC · drop or paste to send"
+                    : !_everyone ? "Only you can send from here · drop or paste to send"
                     : _s.AlwaysVisible ? "Everyone nearby can see you · drop or paste to send"
                     : $"Everyone can see you for {Clock(_visLeft)} · drop or paste to send";
-                acts.Add(Pill("Send files", true, () => _ = PickFiles()));
-                if (!_everyone) acts.Add(Pill("Be visible", false, () => SetEveryone(true)));
+                if (!_everyone && !_s.TrustedOnly) acts.Add(Pill("Be visible", false, () => SetEveryone(true)));
                 break;
             case Route.Devices:
                 h = _sendText is { } st ? (st.kind == "url" ? "Send a link" : "Send some text")
-                    : $"Send {(_sendPaths.Count == 1 ? System.IO.Path.GetFileName(_sendPaths[0]) : $"{_sendPaths.Count} files")}";
+                    : $"Send {(_sendPaths.Count == 1 ? System.IO.Path.GetFileName(_sendPaths[0]) : $"{_sendPaths.Count} {(_sendPaths.Any(Directory.Exists) ? "items" : "files")}")}";
                 p = _m.Nodes.Count > 0 ? "Choose a device" : "Looking for nearby devices…";
                 acts.Add(Pill("Cancel", false, () => { _core.Scan(false); Go(Route.Home); }));
                 if (_sendText == null) acts.Add(Pill("Add files", false, () => _ = PickFiles(add: true)));
                 break;
             case Route.Waiting when t != null:
-                h = t.Pin == null ? $"Connecting to {t.Peer}…" : $"Waiting for {t.Peer}";
-                p = t.Pin == null ? "Hold on, this takes a moment" : "Check the code matches, then accept on the phone";
+                h = t.Queued ? $"Next to {t.Peer}" : t.Pin == null ? $"Connecting to {t.Peer}…" : $"Waiting for {t.Peer}";
+                p = t.Queued ? "Starts once your other send to it is on its way" : t.Pin == null ? "Hold on, this takes a moment" : "Check the code matches, then accept on the phone";
                 acts.Add(Pill("Hide", false, Back));
                 acts.Add(Pill("Cancel send", false, () =>
                 {
@@ -557,10 +583,12 @@ public sealed partial class MainWindow : Window
             var root = Content?.XamlRoot; // null until the window is first shown
             var keyboard = root != null && Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(root) is Control { FocusState: FocusState.Keyboard };
             Actions.Children.Clear();
+            if (_route == Route.Home) Actions.Children.Add(_send ??= new SendPill(() => _ = PickFiles(), () => _ = PickFolderToSend()));
             foreach (var b in acts) Actions.Children.Add(b);
             // Removing the focused button would push focus (and its rectangle) onto the title bar.
             // Keep focus in the footer, and only show a focus ring if the keyboard was in use.
-            if (root != null && acts.Count > 0) acts[0].Focus(keyboard ? FocusState.Keyboard : FocusState.Pointer);
+            var first = _route == Route.Home ? _send?.Main : acts.FirstOrDefault();
+            if (root != null) first?.Focus(keyboard ? FocusState.Keyboard : FocusState.Pointer);
         }
         if (fresh) Rise(Footer);
     }
@@ -585,6 +613,7 @@ public sealed partial class MainWindow : Window
         "lan" => "Wi-Fi",
         "hotspot" or "direct" or "phone_hosted" => "Direct link",
         "same_hotspot" => "Hotspot",
+        "dual" => "Direct + Wi-Fi",
         _ => t.Medium,
     };
 
@@ -609,6 +638,7 @@ public sealed partial class MainWindow : Window
             "direct" => "Wi-Fi Direct",
             "phone_hosted" => "Phone Direct",
             "same_hotspot" => "Phone hotspot",
+            "dual" => "Wi-Fi Direct + Wi-Fi",
             _ => t.Medium,
         };
         var parts = new List<string> { name };
@@ -627,6 +657,17 @@ public sealed partial class MainWindow : Window
             if (t.WarnedSlow || t.State != TState.Xfer || t.Size < 4_000_000 || t.Medium != "bluetooth") continue;
             var now = _clock.ElapsedMilliseconds;
             if (t.MovingSinceMs == 0) { t.MovingSinceMs = now; continue; }
+            // Wi-Fi only, and the network doesn't connect the two: no direct link is coming
+            if (t.Mode == "wifi" && now - t.MovingSinceMs >= 6_000)
+            {
+                t.WarnedSlow = true;
+                if (_s.Mode == "wifi")
+                    ShowNotice("Wi-Fi only can't connect here", "This network blocks it, so this one is on Bluetooth.", 14000,
+                        ("Use Direct", () => { _s.Mode = "direct"; SaveSettings(); _core.SetMode("direct"); if (_route == Route.Settings) RenderSheet(); }));
+                else
+                    ShowNotice("Going over Bluetooth", $"{t.Peer} is on Wi-Fi only, and this network blocks it.", 14000);
+                continue;
+            }
             // a first Wi-Fi Direct link waits on a tap on the phone (and Windows' search): give it time
             if (now - t.MovingSinceMs < 35_000) continue;
             t.WarnedSlow = true;
@@ -649,7 +690,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private static bool IsDirect(string medium) => medium is "hotspot" or "direct" or "phone_hosted";
+    private static bool IsDirect(string medium) => medium is "hotspot" or "direct" or "phone_hosted" or "dual";
 
     /// Once a second while a transfer runs on a direct link: does the PC still have internet?
     private void SampleOnline()
@@ -938,7 +979,7 @@ public sealed partial class MainWindow : Window
             try { p.Kill(entireProcessTree: true); any = true; } catch { }
         }
         if (!any) return;
-        if (_everyone) { _core.SetVisible(false); Once(800, () => { if (_everyone) _core.SetVisible(true); }); }
+        if (_everyone || _s.TrustedOnly) { _core.SetVisible(false); Once(800, ApplyVisibility); }
     }
 
     // =========================================================================== toast
@@ -1186,12 +1227,18 @@ public sealed partial class MainWindow : Window
             name.LostFocus += (_, _) => Commit();
             name.KeyDown += (_, e) => { if (e.Key == VirtualKey.Enter) { e.Handled = true; Commit(); } };
             SheetBody.Children.Add(Setting("Name", name, $"Phones see \"{_s.Name}\"."));
-            SheetBody.Children.Add(Setting("Visibility", Seg([("10 min", _everyone && !_s.AlwaysVisible), ("Always", _everyone && _s.AlwaysVisible), ("Hidden", !_everyone)], i =>
+            SheetBody.Children.Add(Setting("Visibility", Seg([("10 min", _everyone && !_s.AlwaysVisible), ("Always", _everyone && _s.AlwaysVisible), ("Trusted", !_everyone && _s.TrustedOnly), ("Hidden", !_everyone && !_s.TrustedOnly)], i =>
             {
                 _s.AlwaysVisible = i == 1;
+                _s.TrustedOnly = i == 2;
                 SaveSettings();
-                SetEveryone(i != 2);
-            }), _s.AlwaysVisible ? "Phones nearby can always find this PC." : null));
+                SetEveryone(i < 2);
+            }), _s.AlwaysVisible ? "Phones nearby can always find this PC."
+                : !_s.TrustedOnly || _everyone ? null
+                : _trustedDevices.Length == 0 ? "You have no trusted devices yet: pick Always accept when one sends to you."
+                : "Only your trusted devices. Phones on Quick Share can't see this PC."));
+            SheetBody.Children.Add(Setting("Connection", new ModePicker(_s.Mode, m => { _s.Mode = m; SaveSettings(); _core.SetMode(m); }),
+                "If the other device is set differently, the safer one is used."));
             var folder = Pill("Change…", false, () => _ = PickFolder());
             SheetBody.Children.Add(Setting("Save to", folder, _s.Folder));
             SheetBody.Children.Add(Setting("Look", Seg([("Ink", _s.Look == "ink"), ("Monolith", _s.Look == "mono"), ("Field", _s.Look == "field")], i => { SetLook(i switch { 1 => "mono", 2 => "field", _ => "ink" }); SaveSettings(); RenderSheet(); }), null));
@@ -1205,6 +1252,7 @@ public sealed partial class MainWindow : Window
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(trusted, "Trusted devices");
             trusted.Click += (_, _) => { _settingsPage = "trusted"; RenderSheet(); };
             SheetBody.Children.Add(Setting("Trusted devices", trusted, null));
+            if (!IsPackaged) SheetBody.Children.Add(Setting("Send with Drift in Explorer", Toggle("Send with Drift in Explorer", _s.ExplorerMenu, v => { _s.ExplorerMenu = v; SaveSettings(); Shell.ExplorerMenu.Set(v); }), "Right-click files or folders. On Windows 11 it's under Show more options."));
             SheetBody.Children.Add(Setting("Open at sign-in", Toggle("Open at sign-in", _s.OpenAtSignIn, v => { _s.OpenAtSignIn = v; SaveSettings(); SetOpenAtSignIn(v); }), "Starts Drift when you sign in to Windows."));
             Button? reset = null;
             reset = Pill(_btResetting ? "Restarting…" : "Restart Bluetooth", false, () => _ = ResetBluetooth(reset!));
@@ -1409,13 +1457,13 @@ public sealed partial class MainWindow : Window
         _notices = new Shell.Notices();
         _notices.Invoked += a => _dq.TryEnqueue(() => OnNotice(a));
         AppWindow.Closing += (_, e) => { if (!_quitting && KeepInTray) { e.Cancel = true; AppWindow.Hide(); } };
-        if (_s.AlwaysVisible) _everyone = true;
+        _everyone = !_s.TrustedOnly;
         _visTimer = _dq.CreateTimer();
         _visTimer.Interval = TimeSpan.FromSeconds(1);
         _visTimer.Tick += (_, _) =>
         {
             if (_everyone && !_s.AlwaysVisible) { _visLeft -= 1; if (_visLeft <= 0) SetEveryone(false); }
-            _tray?.SetTip(_everyone ? (_s.AlwaysVisible ? "Drift · visible" : $"Drift · visible {Clock(_visLeft)}") : "Drift · hidden");
+            _tray?.SetTip(_everyone ? (_s.AlwaysVisible ? "Drift · visible" : $"Drift · visible {Clock(_visLeft)}") : _s.TrustedOnly ? "Drift · visible to trusted devices" : "Drift · hidden");
             SampleOnline();
             CheckStuckOnBluetooth();
         };
@@ -1545,7 +1593,7 @@ public sealed partial class MainWindow : Window
         if (_btResetting) return;
         _btResetting = true;
         b.Content = "Restarting…"; b.IsEnabled = false;
-        var wasVisible = _everyone;
+        var wasVisible = _everyone || _s.TrustedOnly;
         try
         {
             if (await Windows.Devices.Radios.Radio.RequestAccessAsync() != Windows.Devices.Radios.RadioAccessStatus.Allowed)
@@ -1564,17 +1612,19 @@ public sealed partial class MainWindow : Window
         catch { ShowNotice("Couldn't restart Bluetooth", "Turn it off and on in Quick Settings instead.", 6000); }
         finally
         {
-            if (wasVisible && _everyone) _core.SetVisible(true);
+            if (wasVisible) ApplyVisibility();
             _btResetting = false;
             if (_route == Route.Settings) { _sheetSig = ""; RenderSheet(); }
         }
     }
 
+    private void ApplyVisibility() => _core.SetVisible(_everyone, _s.TrustedOnly);
+
     private void SetEveryone(bool on)
     {
         _everyone = on;
         _visLeft = 600;
-        _core.SetVisible(on);
+        ApplyVisibility();
         if (_route == Route.Settings) RenderSheet();
         if (_route == Route.Home) RenderFooter(false);
     }
@@ -1607,6 +1657,14 @@ public sealed partial class MainWindow : Window
         WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
         var files = await picker.PickMultipleFilesAsync();
         if (files.Count > 0) ChooseDevice(files.Select(f => f.Path).ToList(), add);
+    }
+
+    private async Task PickFolderToSend()
+    {
+        var picker = new Windows.Storage.Pickers.FolderPicker();
+        picker.FileTypeFilter.Add("*");
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
+        if (await picker.PickSingleFolderAsync() is { Path.Length: > 0 } f) ChooseDevice([f.Path]);
     }
 
     private async Task PickFolder()
@@ -1661,7 +1719,7 @@ public sealed partial class MainWindow : Window
             if (c.Contains(StandardDataFormats.StorageItems))
             {
                 var items = await c.GetStorageItemsAsync();
-                ChooseDevice(items.OfType<Windows.Storage.StorageFile>().Select(f => f.Path).Where(p => !string.IsNullOrEmpty(p)).ToList());
+                ChooseDevice(items.Select(f => f.Path).Where(p => !string.IsNullOrEmpty(p)).ToList());
             }
             else if (c.Contains(StandardDataFormats.Text))
             {
@@ -1735,7 +1793,7 @@ public sealed partial class MainWindow : Window
             return;
         }
         var items = await e.DataView.GetStorageItemsAsync();
-        var paths = items.OfType<Windows.Storage.StorageFile>().Select(f => f.Path).Where(p => !string.IsNullOrEmpty(p)).ToList();
+        var paths = items.Select(f => f.Path).Where(p => !string.IsNullOrEmpty(p)).ToList();
         ChooseDevice(paths, add: true);
     }
 
@@ -1831,7 +1889,7 @@ public sealed partial class MainWindow : Window
         {
             Route.Transfer when f != null => $"{(_s.Details ? LinkDetail(f, live: true) : LinkName(f))} · {Rate(f.Bps)}".ToUpperInvariant(),
             Route.Done when f != null && _s.Details && f.Medium != "bluetooth" => LinkDetail(f).ToUpperInvariant(),
-            Route.Home => _everyone ? (_s.AlwaysVisible ? "VISIBLE" : $"VISIBLE {Clock(_visLeft)}") : "HIDDEN",
+            Route.Home => _everyone ? (_s.AlwaysVisible ? "VISIBLE" : $"VISIBLE {Clock(_visLeft)}") : _s.TrustedOnly ? "TRUSTED ONLY" : "HIDDEN",
             Route.Waiting or Route.Request when f?.Pin != null => $"CODE {f.Pin}",
             _ => "",
         };

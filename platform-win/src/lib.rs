@@ -47,6 +47,7 @@ impl Platform for WinPlatform {
 
     fn join_group(&self, device_name: String, pin: String) -> BoxFuture<'_, Result<JoinedGroup>> {
         Box::pin(async move {
+            let using = InUse::new(); // from now on, no idle timer may close this phone's link
             let link = wfd::join_group(&device_name, &pin, Duration::from_secs(30)).await?;
             // the group's gateway must never become our default route (F5): fix the port once, off
             // the transfer's path
@@ -55,7 +56,7 @@ impl Platform for WinPlatform {
                 Ok(_) => {}
                 Err(e) => tracing::warn!("default-route guard: {e:#}"),
             });
-            Ok(JoinedGroup { remote_ip: link.remote_ip.clone(), local_ip: link.local_ip.clone(), guard: Box::new(WarmLink(Some(link))) })
+            Ok(JoinedGroup { remote_ip: link.remote_ip.clone(), local_ip: link.local_ip.clone(), guard: Box::new(WarmLink(Some(link), using)) })
         })
     }
 
@@ -75,24 +76,64 @@ impl Platform for WinPlatform {
 
 /// Keeps a phone's Wi-Fi Direct link up for a minute after the share is done with it: the next share
 /// to that phone reopens it at once (0.2 s) instead of waiting for Windows to find the phone (5–10 s).
-struct WarmLink(Option<wfd::ClientLink>);
+///
+/// Closing any handle to a phone's link takes the link down for every share on it, so nothing is closed
+/// while a share is joining or using one (a retry used to lose its link to the first attempt's timer).
+struct WarmLink(Option<wfd::ClientLink>, InUse);
 
-static WARM: std::sync::Mutex<Option<(u64, wfd::ClientLink)>> = std::sync::Mutex::new(None);
+/// Idle links kept warm, and how many shares are joining or using one.
+static WARM: std::sync::Mutex<(Vec<wfd::ClientLink>, usize)> = std::sync::Mutex::new((Vec::new(), 0));
 static WARM_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-impl Drop for WarmLink {
+struct InUse;
+
+impl InUse {
+    fn new() -> Self {
+        WARM.lock().unwrap().1 += 1;
+        InUse
+    }
+}
+
+impl Drop for InUse {
     fn drop(&mut self) {
-        let Some(link) = self.0.take() else { return };
+        WARM.lock().unwrap().1 -= 1;
         let generation = WARM_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        // replaces (and so closes) any older warm link
-        *WARM.lock().unwrap() = Some((generation, link));
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(60));
             let mut w = WARM.lock().unwrap();
-            if w.as_ref().is_some_and(|(g, _)| *g == generation) {
+            // the last share to end closes them; a newer one restarts the minute
+            if w.1 == 0 && !w.0.is_empty() && WARM_GEN.load(std::sync::atomic::Ordering::Relaxed) == generation {
                 tracing::info!("closing the idle Wi-Fi Direct link");
-                *w = None;
+                w.0.clear();
             }
         });
+    }
+}
+
+/// Drift is quitting: close the links kept warm now. Their timers would run into a core, and a WinRT, that
+/// are gone (seen once: the process hung for the minute, then crashed on "closing the idle link").
+pub fn close_warm_links() {
+    WARM_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed); // whatever is still counting down gives up
+    let links = std::mem::take(&mut WARM.lock().unwrap().0);
+    if !links.is_empty() {
+        tracing::info!(n = links.len(), "closing the Wi-Fi Direct links kept warm");
+    }
+}
+
+/// Keep WinRT loaded for as long as the process lives: links are opened on the core's threads but may be
+/// closed on another one, after those have ended.
+pub fn keep_winrt() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: no preconditions; the usage count is never given back, on purpose.
+    ONCE.call_once(|| unsafe {
+        let _ = windows::Win32::System::Com::CoIncrementMTAUsage();
+    });
+}
+
+impl Drop for WarmLink {
+    fn drop(&mut self) {
+        if let Some(link) = self.0.take() {
+            WARM.lock().unwrap().0.push(link); // `InUse` drops next and starts the minute
+        }
     }
 }

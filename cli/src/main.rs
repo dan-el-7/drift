@@ -181,6 +181,7 @@ async fn main() -> Result<()> {
         download_dir: downloads().join("Drift"),
         ladder: Config::default_ladder(),
         device_key: None,
+        trusted_only: false,
     };
     let mut yes = false;
     while let Some(a) = args.next() {
@@ -227,7 +228,8 @@ async fn main() -> Result<()> {
                     }
                 }
                 ReceiveEvent::Text { item, content } => println!("[{id}] {:?}: {content}", item.kind),
-                ReceiveEvent::FileSaved { path, bytes } => println!("[{id}] saved {} ({})", path.display(), human(bytes as f64)),
+                ReceiveEvent::FileSaved { path, bytes, .. } => println!("[{id}] saved {} ({})", path.display(), human(bytes as f64)),
+                ReceiveEvent::Mode(m) => println!("[{id}] connection mode: {}", m.name()),
                 ReceiveEvent::Completed => println!("[{id}] done"),
                 ReceiveEvent::Declined => println!("[{id}] declined"),
                 ReceiveEvent::Cancelled => println!("[{id}] cancelled by sender"),
