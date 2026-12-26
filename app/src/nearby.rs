@@ -246,27 +246,33 @@ pub fn discover_with(resolver: Option<Resolver>) -> Result<(Discovery, mpsc::Unb
 /// (and left the first share in trouble). A send waits here for its turn.
 static BT_TURNS: std::sync::Mutex<Option<HashMap<[u8; 6], Arc<tokio::sync::Semaphore>>>> = std::sync::Mutex::new(None);
 
-async fn bt_turn(mac: [u8; 6], events: &mpsc::UnboundedSender<SendEvent>) -> Option<tokio::sync::OwnedSemaphorePermit> {
+async fn bt_turn(mac: [u8; 6], events: &mpsc::UnboundedSender<SendEvent>) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
     let turns = BT_TURNS.lock().unwrap().get_or_insert_default().entry(mac).or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1))).clone();
     if let Ok(p) = turns.clone().try_acquire_owned() {
-        return Some(p);
+        return Some(Arc::new(p));
     }
     tracing::info!("another send is using the Bluetooth link to this device; waiting for it");
     let _ = events.send(SendEvent::Queued);
-    turns.acquire_owned().await.ok()
+    turns.acquire_owned().await.ok().map(Arc::new)
 }
 
 #[cfg(windows)]
-async fn open_bt(mac: [u8; 6], service: &'static str) -> Result<tokio::io::DuplexStream> {
+async fn open_bt(mac: [u8; 6], service: &'static str, turn: Option<Arc<tokio::sync::OwnedSemaphorePermit>>) -> Result<tokio::io::DuplexStream> {
     use drift_platform_win::bt;
     let mut a = [0u8; 8];
     a[2..].copy_from_slice(&mac);
     let addr = u64::from_be_bytes(a);
-    bt::bridge(tokio::task::spawn_blocking(move || bt::connect_rfcomm_blocking(addr, ble::name_uuid(service))).await??)
+    // Windows can't abandon a connect half way. A cancelled send leaves it running for some seconds, so it
+    // keeps the turn until it's over: the next send met "only one usage of each socket address".
+    bt::bridge(tokio::task::spawn_blocking(move || {
+        let r = bt::connect_rfcomm_blocking(addr, ble::name_uuid(service));
+        drop(turn);
+        r
+    }).await??)
 }
 
 #[cfg(not(windows))]
-async fn open_bt(mac: [u8; 6], service: &'static str) -> Result<tokio::net::TcpStream> {
+async fn open_bt(mac: [u8; 6], service: &'static str, _turn: Option<Arc<tokio::sync::OwnedSemaphorePermit>>) -> Result<tokio::net::TcpStream> {
     let connector = BT_CONNECTOR.read().unwrap().clone();
     match connector {
         Some(c) => c(mac, ble::name_uuid(service)).await,
@@ -280,12 +286,12 @@ pub const BT_REFUSED: &str = "Bluetooth link refused";
 
 /// `open_bt`, up to three times. A quick refusal: the device is still closing its last link. No answer
 /// (5 s): often just missed, a radio that has been busy with Wi-Fi answers the next call.
-async fn connect_bt(mac: [u8; 6], service: &'static str) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static> {
+async fn connect_bt(mac: [u8; 6], service: &'static str, turn: &Option<Arc<tokio::sync::OwnedSemaphorePermit>>) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static> {
     let mut refused = 0;
     let mut tries = 0;
     loop {
         let t = Instant::now();
-        let e = match open_bt(mac, service).await {
+        let e = match open_bt(mac, service, turn.clone()).await {
             Ok(s) => return Ok(s),
             Err(e) => e,
         };
@@ -335,9 +341,14 @@ pub async fn send_items(
     let info = EndpointInfo::new_drift(our_name, crate::DEVICE_TYPE).encode();
     let offer = drift_net::send::default_offer();
     let mut last_err = None;
+    let wifi_only = local.mode.unwrap_or_else(drift_net::mode::ours) == drift_net::mode::Mode::WifiOnly;
     for route in &device.routes {
+        // a direct link still warm from the last share looks like a network
+        if wifi_only && matches!(route, Route::Lan { addr: SocketAddr::V4(a) } if drift_net::upgrade::on_direct_link(*a.ip())) {
+            continue;
+        }
         let mut slot = None;
-        let conn = match route {
+        let connecting = async { match route {
             Route::Lan { addr } => match tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(addr)).await {
                 Ok(Ok(sock)) => {
                     let sock = drift_net::channel::Link::new(sock);
@@ -349,10 +360,18 @@ pub async fn send_items(
             Route::Bluetooth { mac } | Route::DriftBluetooth { mac } => {
                 let service = if matches!(route, Route::DriftBluetooth { .. }) { DRIFT_BT_SERVICE } else { crate::SERVICE_ID };
                 slot = bt_turn(*mac, &events).await;
-                match connect_bt(*mac, service).await {
+                match connect_bt(*mac, service, &slot).await {
                     Ok(stream) => drift_net::send::connect(stream, &local, &info, &offer).await,
                     Err(e) => Err(e),
                 }
+            }
+        } };
+        // cancelled before there was anyone to tell: stop dialling
+        let conn = tokio::select! {
+            c = connecting => c,
+            _ = async { cancel.as_ref().unwrap().notified().await }, if cancel.is_some() => {
+                let _ = events.send(SendEvent::Cancelled);
+                bail!("cancelled while connecting");
             }
         };
         match conn {
@@ -422,5 +441,25 @@ mod tests {
     fn mdns_instance_decodes_endpoint_id() {
         let name = drift_core::endpoint::mdns_instance_name(b"WXYZ");
         assert_eq!(mdns_endpoint_id(&format!("{name}._FC9F5ED42C8A._tcp.local.")).as_deref(), Some("WXYZ"));
+    }
+
+    /// Cancelling while still connecting stops at once, and the UI hears it.
+    #[tokio::test]
+    async fn cancel_stops_a_send_that_is_still_connecting() {
+        // an address nothing answers on (TEST-NET-1): the connect alone would take 5 s
+        let device = NearbyDevice { endpoint_id: "GONE".into(), name: "Gone".into(), device_type: DeviceType::Phone, routes: vec![Route::Lan { addr: "192.0.2.1:9".parse().unwrap() }], drift: true };
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (pin, _pin) = tokio::sync::oneshot::channel();
+        let local = crate::local_identity(*b"TEST");
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            c.notify_one();
+        });
+        let t = Instant::now();
+        let r = send_items(&device, vec![], vec![], local, "Test", Arc::new(drift_net::NoPlatform), Arc::new(Health::default()), None, pin, tx, Some(cancel)).await;
+        assert!(r.is_err() && t.elapsed() < Duration::from_secs(2), "took {:?}", t.elapsed());
+        assert!(matches!(rx.recv().await, Some(SendEvent::Cancelled)));
     }
 }

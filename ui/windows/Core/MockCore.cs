@@ -27,7 +27,7 @@ public sealed class MockCore : ICore
     private string _dir = "";
     private CancellationTokenSource? _scan;
     private static readonly (string id, string name, string kind)[] Devices =
-        [("QCGU", "Dan's phone", "phone"), ("T4B1", "Pixel Tablet", "tablet"), ("AS9X", "Asha's Galaxy", "phone")];
+        [("QCGU", "Dan's phone", "phone"), ("T4B1", "Pixel Tablet", "tablet"), ("AS9X", "Redmi Note 12 Pro 5G", "phone")];
 
     private void Emit(object e) => Event?.Invoke(CoreEvent.Parse(JsonSerializer.Serialize(e, CoreEvent.Json))!);
     // `--pin 1234` fixes the code (for comparing frames with the prototype).
@@ -170,7 +170,7 @@ public sealed class MockCore : ICore
 
     public void Configure(string deviceName, string downloadDir) => _dir = downloadDir;
 
-    // Trust, mocked: Ctrl+5 sends from "Asha's Galaxy" (a Drift device); once trusted, it skips the prompt.
+    // Trust, mocked: Ctrl+5 sends from "Redmi Note 12 Pro 5G" (a Drift device); once trusted, it skips the prompt.
     private readonly List<(string id, string name)> _trusted = new();
     private readonly Dictionary<ulong, string> _driftPeers = new();
     private void EmitTrusted() => Emit(new { t = "trusted", devices = _trusted.Select(d => new { d.id, d.name, auto = true }).ToArray() });
@@ -182,8 +182,8 @@ public sealed class MockCore : ICore
         var id = Interlocked.Increment(ref _next) - 1;
         var files = new[] { new FileInfo("Notes from Asha.pdf", 4_200_000) };
         bool trusted;
-        lock (_lock) { _driftPeers[id] = "Asha's Galaxy"; trusted = _trusted.Any(d => d.name == "Asha's Galaxy"); _sims.Add(new Sim { Id = id, Total = files[0].Size, SavePath = Path.Combine(_dir, files[0].Name), Running = trusted }); }
-        Emit(new { t = "incoming", share = id, from = "Asha's Galaxy", kind = "phone", pin = Pin(), files, direction = "incoming", drift = true, trusted, auto = trusted });
+        lock (_lock) { _driftPeers[id] = "Redmi Note 12 Pro 5G"; trusted = _trusted.Any(d => d.name == "Redmi Note 12 Pro 5G"); _sims.Add(new Sim { Id = id, Total = files[0].Size, SavePath = Path.Combine(_dir, files[0].Name), Running = trusted }); }
+        Emit(new { t = "incoming", share = id, from = "Redmi Note 12 Pro 5G", kind = "phone", pin = Pin(), files, direction = "incoming", drift = true, trusted, auto = trusted });
         if (trusted) Emit(new { t = "accepted", share = id, direction = "incoming" });
     }
 

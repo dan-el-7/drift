@@ -118,10 +118,12 @@ private fun stiff(responseMs: Int): Float { val w = 2 * PI / (responseMs / 1000.
 @Composable
 private fun T(
     text: String, size: TextUnit = 13.sp, color: Color = LocalPal.current.fg, weight: Int = 400,
-    mono: Boolean = false, tracking: TextUnit = 0.sp, modifier: Modifier = Modifier, maxLines: Int = Int.MAX_VALUE,
+    mono: Boolean = false, tracking: TextUnit = 0.sp, modifier: Modifier = Modifier, maxLines: Int = Int.MAX_VALUE, center: Boolean = false,
 ) = BasicText(
     text, modifier,
-    style = TextStyle(color = color, fontSize = size, fontFamily = if (mono) GeistMono else Geist, fontWeight = FontWeight(weight), letterSpacing = tracking),
+    style = TextStyle(color = color, fontSize = size, fontFamily = if (mono) GeistMono else Geist, fontWeight = FontWeight(weight), letterSpacing = tracking,
+        textAlign = if (center) androidx.compose.ui.text.style.TextAlign.Center else androidx.compose.ui.text.style.TextAlign.Unspecified,
+        lineBreak = if (center) androidx.compose.ui.text.style.LineBreak.Heading else androidx.compose.ui.text.style.LineBreak.Unspecified), // even lines
     maxLines = maxLines, overflow = TextOverflow.Ellipsis,
 )
 
@@ -361,15 +363,16 @@ private fun StageLabels(r: Route, m: StageModel, peerName: String?, base: Palett
             val a = ((k - 0.8f) / 0.2f).coerceIn(0f, 1f) * k.coerceIn(0f, 1f)
             key(d.id) {
                 Column(
-                    Modifier.at(cx + o.x.dp - 60.dp, cy + o.y.dp - 22.dp).width(120.dp).height(78.dp)
+                    Modifier.at(cx + o.x.dp - 60.dp, cy + o.y.dp - 22.dp).width(120.dp)
                         .graphicsLayer { alpha = a }
                         .clip(RoundedCornerShape(12.dp))
                         .clickable(enabled = a > 0.5f) { Drift.send(d); Drift.scan(false) }
-                        .padding(start = 4.dp, end = 4.dp, bottom = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.Bottom),
+                        // the drop is above; a long name takes a second line, downwards
+                        .padding(start = 4.dp, end = 4.dp, top = 44.dp, bottom = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    T(d.name, 12.sp, base.fg, weight = 500, maxLines = 1)
+                    T(d.name, 12.sp, base.fg, weight = 500, maxLines = 2, center = true)
                     // Link details adds whether it runs Drift, as on the desktop
                     val kind = d.kind + if (Drift.linkDetails && d.drift) " · drift" else ""
                     if (kind.isNotEmpty()) T(kind.uppercase(), 10.5.sp, base.g1, mono = true, tracking = 0.04.em, maxLines = 1)
@@ -741,7 +744,7 @@ private fun SettingsSheet(close: () -> Unit, onPage: (Boolean) -> Unit) {
                         Pill(label, primary = Drift.visibility == v, modifier = Modifier.weight(1f), tight = true) { Drift.show(v) }
                 }
                 T(when (Drift.visibility) {
-                    Visibility.TenMinutes -> "Everyone nearby, for 10 minutes."
+                    Visibility.TenMinutes -> "Everyone nearby, for 10 minutes, while Drift is open."
                     Visibility.Always -> "Everyone nearby, while Drift is open."
                     Visibility.Trusted -> if (Drift.trusted.isEmpty()) "Only trusted devices, and you have none yet: pick Always accept when one sends to you."
                         else "Only your trusted devices. Phones on Quick Share can't see you."

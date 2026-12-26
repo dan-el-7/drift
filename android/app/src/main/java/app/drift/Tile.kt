@@ -105,6 +105,7 @@ class VisibleService : Service() {
         if (Drift.preparingSend) return Status("Preparing to send", "Drift", busy = true)
         if (Drift.savingFiles > 0) return Status("Saving files", "Drift", busy = true)
         if (tileActive && Drift.visible) return Status("Visible to nearby devices", "Tap the Drift tile to hide.")
+        if (heldOpen && Drift.visible) return Status("Visible to nearby devices", "Drift is open behind the lock screen.")
         return null
     }
 
@@ -156,8 +157,10 @@ class VisibleService : Service() {
         if (active === this) {
             active = null
             tileActive = false
+            heldOpen = false
         }
         refreshTile()
+        Drift.frontChanged() // nothing keeps Drift awake now, unless it's open
         super.onDestroy()
     }
 
@@ -192,6 +195,11 @@ class VisibleService : Service() {
             tileActive = true
             return true
         }
+
+        /** The phone was locked with Drift open: stay awake to receive, until it's opened again or hidden. */
+        private var heldOpen = false
+        fun holdOpen(ctx: Context) { if (ensure(ctx)) { heldOpen = true; active?.update() } }
+        fun releaseOpen() { if (heldOpen) { heldOpen = false; active?.update() } }
 
         fun visibilityChanged() {
             if (!Drift.visible) tileActive = false

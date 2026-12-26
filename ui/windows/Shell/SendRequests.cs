@@ -88,6 +88,20 @@ public static class ExplorerMenu
 {
     private static readonly string[] Keys = [@"Software\Classes\*\shell\DriftSend", @"Software\Classes\Directory\shell\DriftSend"];
 
+    /// At startup: keep the entry pointing at a Drift that exists. One that belongs to another copy that's
+    /// still there is left alone, so trying a portable Drift doesn't take over the installed one's.
+    public static void Refresh()
+    {
+        try
+        {
+            using var c = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(Keys[0] + @"\command");
+            var target = (c?.GetValue(null) as string)?.Split('"', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+            if (target != null && File.Exists(target) && !string.Equals(target, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase)) return;
+        }
+        catch { }
+        Set(true);
+    }
+
     public static void Set(bool on)
     {
         try

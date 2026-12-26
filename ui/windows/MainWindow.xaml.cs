@@ -158,7 +158,7 @@ public sealed partial class MainWindow : Window
         _core.Start(_s.Name, _s.Folder, _s.Mode); // the name phones show
         ApplyVisibility();               // the app opens visible for 10 minutes, unless set otherwise
         // only the installed app: a dev build would point the menu at itself
-        if (Shell.Updates.Version != null && !IsPackaged) Shell.ExplorerMenu.Set(_s.ExplorerMenu);
+        if (Shell.Updates.Version != null && !IsPackaged && _core is not MockCore && _s.ExplorerMenu) Shell.ExplorerMenu.Refresh();
         Go(Route.Home);
         window.Changed += OnAppWindowChanged;
         Activated += OnWindowActivated;
@@ -1743,13 +1743,28 @@ public sealed partial class MainWindow : Window
         if (_m.Nodes.Any(n => n.Id == id && n.Tag != null)) return;
         var n = _m.AddNode(id, name, kind);
         var label = new StackPanel { Spacing = 2, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom };
-        label.Children.Add(new TextBlock { Text = name, FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.Medium, Foreground = Brush(D.Fg), HorizontalAlignment = HorizontalAlignment.Center, FontFamily = (FontFamily)Application.Current.Resources["DriftText"] });
+        // a long name takes a second line (it used to be cut off at both ends), a very long one ends in "…"
+        var title = new TextBlock { Text = name, FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.Medium, Foreground = Brush(D.Fg), HorizontalAlignment = HorizontalAlignment.Center, FontFamily = (FontFamily)Application.Current.Resources["DriftText"],
+            TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap, MaxLines = 2, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 112 };
+        title.Measure(new Windows.Foundation.Size(112, double.PositiveInfinity));
+        var two = title.DesiredSize.Height;
+        var second = two > 22 ? two / 2 : 0;
+        // even lines ("Redmi Note / 12 Pro 5G", not "Redmi Note 12 Pro / 5G"): as narrow as two lines allow
+        for (var w = 108.0; second > 0 && w >= 60; w -= 4)
+        {
+            title.MaxLines = 0;
+            title.Measure(new Windows.Foundation.Size(w, double.PositiveInfinity));
+            if (title.DesiredSize.Height > two + 1) break;
+            title.MaxWidth = w;
+        }
+        title.MaxLines = 2;
+        label.Children.Add(title);
         if (kind.Length > 0)
             label.Children.Add(new TextBlock { Text = kind.ToUpperInvariant(), FontSize = 10.5, CharacterSpacing = 40, Foreground = Brush(D.Grey1), HorizontalAlignment = HorizontalAlignment.Center, FontFamily = (FontFamily)Application.Current.Resources["DriftMono"] });
         // The button covers the drop (the click target) and keeps the label clear below it.
         var b = new Button
         {
-            Style = Bare, Content = label, Width = 120, Height = 78, Padding = new Thickness(4, 0, 4, 4), VerticalContentAlignment = VerticalAlignment.Bottom,
+            Style = Bare, Content = label, Width = 120, Height = 78 + second, Padding = new Thickness(4, 0, 4, 4), VerticalContentAlignment = VerticalAlignment.Bottom,
             CornerRadius = new CornerRadius(12), Opacity = 0,
         };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(b, $"Send to {name}");

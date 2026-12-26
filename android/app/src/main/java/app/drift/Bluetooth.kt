@@ -106,11 +106,18 @@ object Bluetooth {
 
     private var advertising: AdvertiseCallback? = null
 
+    // Adverts belong to the system: a frozen or stuck Drift would stay on the air for good. So each one ends
+    // by itself, and Drift renews it for as long as it's awake.
+    private val renewer = android.os.Handler(android.os.Looper.getMainLooper())
+    private const val ADVERT_MS = 180_000 // the most Android allows
+
     /** Advertise the core's 0xFEF3 service data (null = stop). Non-connectable: PCs reach us over
      *  Bluetooth Classic (RFCOMM), the advert only says we're here. */
     fun advertise(ctx: Context, data: ByteArray?) {
         val adv = runCatching { adapter(ctx)?.bluetoothLeAdvertiser }.onFailure { Log.w(TAG, "advertiser: $it") }.getOrNull()
         Log.i(TAG, "advertise ${data?.size ?: "stop"} bytes, advertiser=${adv != null}")
+        renewer.removeCallbacksAndMessages(null)
+        if (data != null) renewer.postDelayed({ advertise(ctx, data) }, ADVERT_MS - 20_000L)
         advertising?.let { cb -> runCatching { adv?.stopAdvertising(cb) } }
         advertising = null
         if (data == null || adv == null) return
@@ -122,7 +129,7 @@ object Bluetooth {
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
             .setConnectable(false)
-            .setTimeout(0)
+            .setTimeout(ADVERT_MS)
             .build()
         val ad = AdvertiseData.Builder().setIncludeDeviceName(false).addServiceData(COPRESENCE, data).build()
         runCatching { adv.startAdvertising(settings, ad, cb); advertising = cb }.onFailure { Log.w(TAG, "startAdvertising: $it") }

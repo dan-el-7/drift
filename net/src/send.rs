@@ -98,7 +98,7 @@ pub struct ConnectedOut {
     pub bootstrap_lan: bool,
     /// Our turn on the Bluetooth link to this device (set by the caller), given up as soon as the share
     /// has left Bluetooth: two devices can only have one such link at a time.
-    pub boot_slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    pub boot_slot: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     pub rd: BoxRead,
     pub wr: BoxWrite,
 }
@@ -352,11 +352,15 @@ async fn stream_files(files: Vec<(PathBuf, OutgoingFile)>, writer: Writer, sent:
 /// Hotspot (the phone joins it as a normal network, works with Windows' GO;
 /// Windows rejects Android's fast Wi-Fi Direct join, NOTES.md attempt 4), then
 /// Direct, then LAN (both on the same network; slower but never disruptive).
-fn rungs_for_request(req: &nc::bandwidth_upgrade_negotiation_frame::upgrade_path_info::UpgradePathRequest) -> Vec<Rung> {
+///
+/// Already on the network with a stock phone, Windows leaves it there: the phone can't join our Wi-Fi
+/// Direct group, and hosting one on the radio that carries the share cost the connection after 20 s.
+fn rungs_for_request(req: &nc::bandwidth_upgrade_negotiation_frame::upgrade_path_info::UpgradePathRequest, stock_on_lan: bool) -> Vec<Rung> {
+    let direct_works = !(cfg!(windows) && stock_on_lan);
     let wants = |m: UpiMedium| req.mediums.contains(&(m as i32));
     [(UpiMedium::WifiHotspot, Rung::PcHostedHotspot), (UpiMedium::WifiDirect, Rung::PcHostedDirect), (UpiMedium::WifiLan, Rung::Lan)]
         .into_iter()
-        .filter(|(m, _)| wants(*m))
+        .filter(|(m, r)| wants(*m) && (direct_works || *r != Rung::PcHostedDirect) && !(stock_on_lan && *r == Rung::Lan))
         .map(|(_, r)| r)
         .collect()
 }
@@ -615,7 +619,7 @@ pub async fn run_items(
                                         .and_then(|b| <[u8; 4]>::try_from(b).ok()).map(std::net::Ipv4Addr::from);
                                     tracing::info!(?peer_ip, "phone's Wi-Fi address");
                                     if let Some(ip) = peer_ip { upgrader.set_peer_ip(ip); peer_lan_ip = Some(ip); }
-                                    let mut rungs = rungs_for_request(&req);
+                                    let mut rungs = rungs_for_request(&req, !peer_drift && conn.bootstrap_lan);
                                     if session.drift().agreed(our_mode) == Mode::WifiOnly { rungs.retain(|r| r.is_lan()); }
                                     if let Some(a) = &allowed { rungs.retain(|r| a.contains(r)); }
                                     if rungs.is_empty() {
@@ -853,5 +857,17 @@ mod hold_tests {
         assert!(g.start(t0));
         assert!(g.start(t0 + Duration::from_secs(5)), "second start keeps the first deadline");
         assert_eq!(g.poll(t0 + HoldGate::MAX, true, false).map(|r| r.1), Some("hold cap reached"));
+    }
+
+    #[test]
+    fn a_stock_phone_already_on_the_network_stays_there() {
+        let req = nc::bandwidth_upgrade_negotiation_frame::upgrade_path_info::UpgradePathRequest {
+            mediums: vec![UpiMedium::WifiDirect as i32, UpiMedium::WifiLan as i32, UpiMedium::Bluetooth as i32],
+            ..Default::default()
+        };
+        assert_eq!(rungs_for_request(&req, false), [Rung::PcHostedDirect, Rung::Lan]);
+        if cfg!(windows) {
+            assert!(rungs_for_request(&req, true).is_empty(), "nothing better to offer: it's told so and carries on");
+        }
     }
 }

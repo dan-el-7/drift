@@ -3,7 +3,8 @@ name = "drift-platform-win"
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+# On other systems this crate is empty (lib.rs is cfg(windows)), so the workspace builds there too.
+[target.'cfg(windows)'.dependencies]
 anyhow = "1.0.104"
 drift-net = { version = "0.1.0", path = "../net" }
 rand = "0.8"

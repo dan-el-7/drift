@@ -297,8 +297,50 @@ object Drift {
             visibleUntil = System.currentTimeMillis() + 10 * 60_000
             main.postDelayed(hide, 10 * 60_000)
         } else visibleUntil = 0
-        cmd("visibility", "everyone" to (v == Visibility.TenMinutes || v == Visibility.Always), "trusted" to (v == Visibility.Trusted))
+        paused = false
+        applyVisibility()
+        frontChanged()
         VisibleService.visibilityChanged()
+    }
+
+    private fun applyVisibility() {
+        val v = if (paused) Visibility.Hidden else visibility
+        cmd("visibility", "everyone" to (v == Visibility.TenMinutes || v == Visibility.Always), "trusted" to (v == Visibility.Trusted))
+    }
+
+    /** Off the air because Drift isn't open; [visibility] is what comes back with it. */
+    private var paused = false
+    private val pause = object : Runnable {
+        override fun run() {
+            if (DriftApp.inFront || VisibleService.running || !visible || paused) return
+            // Locked with Drift open: they've put the phone down to receive, so stay on (also when the lock
+            // screen lights up). Someone is still being asked: wait for the answer.
+            if ((leftByLocking && locked()) || transfers.any { it.state == TState.Request }) { main.postDelayed(this, 15_000); return }
+            paused = true
+            applyVisibility()
+        }
+    }
+
+    private var leftByLocking = false
+    private fun locked() = app.getSystemService(android.os.PowerManager::class.java)?.isInteractive == false ||
+        app.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == true
+
+    /**
+     * Drift came to the front, or left it (or its service ended). Android soon freezes an app nobody
+     * sees, but its Bluetooth advert carries on: PCs listed this phone and nothing answered. So go off the
+     * air shortly after leaving, and come back with the app. The tile keeps it on, through its service.
+     */
+    fun frontChanged() {
+        main.removeCallbacks(pause)
+        if (!DriftApp.inFront) {
+            leftByLocking = locked()
+            // Android would freeze Drift within minutes: visible, but deaf. The service keeps it awake.
+            if (leftByLocking && visible) VisibleService.holdOpen(app)
+            main.postDelayed(pause, 10_000)
+            return
+        }
+        VisibleService.releaseOpen()
+        if (paused) { paused = false; applyVisibility() }
     }
 
     // what the core last asked of Bluetooth, to replay once permission is granted (first launch)
