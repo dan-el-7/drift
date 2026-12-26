@@ -3,7 +3,8 @@ using Velopack.Sources;
 
 namespace Drift.Shell;
 
-/// Updates from GitHub Releases (Velopack). Drift only looks (a minute after start, then every 6 hours)
+/// Updates from GitHub Releases (Velopack). Drift only looks (a minute after start, then every 6 hours, or
+/// 5 minutes later if it couldn't reach GitHub)
 /// and says when there's a new version; nothing is downloaded or installed until the user picks Update.
 /// A dev build (not installed by Setup) never checks.
 public static class Updates
@@ -35,6 +36,7 @@ public static class Updates
         try { await Task.Delay(TimeSpan.FromMinutes(1), ct); } catch { return; }
         while (!ct.IsCancellationRequested)
         {
+            var next = TimeSpan.FromHours(6);
             try
             {
                 if (await m.CheckForUpdatesAsync() is { } info)
@@ -43,8 +45,8 @@ public static class Updates
                     found(info.TargetFullRelease.Version.ToString());
                 }
             }
-            catch { /* offline, GitHub down, rate-limited: try again later */ }
-            try { await Task.Delay(TimeSpan.FromHours(6), ct); } catch { return; }
+            catch { next = TimeSpan.FromMinutes(5); } // offline, GitHub down, rate-limited: soon again
+            try { await Task.Delay(next, ct); } catch { return; }
         }
     }
 
