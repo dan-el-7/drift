@@ -25,16 +25,26 @@ pub type BtConnector = Arc<
     dyn Fn([u8; 6], [u8; 16]) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<tokio::net::TcpStream>> + Send>> + Send + Sync,
 >;
 static BT_CONNECTOR: std::sync::RwLock<Option<BtConnector>> = std::sync::RwLock::new(None);
-static BLE_FEED: std::sync::Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>> = std::sync::Mutex::new(None);
+/// The same for a BLE channel: the address its advert came from, and the channel's number (PSM).
+pub type ChannelConnector = Arc<
+    dyn Fn([u8; 6], u16) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<tokio::net::TcpStream>> + Send>> + Send + Sync,
+>;
+static CHANNEL_CONNECTOR: std::sync::RwLock<Option<ChannelConnector>> = std::sync::RwLock::new(None);
+static BLE_FEED: std::sync::Mutex<Option<mpsc::UnboundedSender<(Vec<u8>, Option<[u8; 6]>)>>> = std::sync::Mutex::new(None);
 
 pub fn set_bt_connector(c: Option<BtConnector>) {
     *BT_CONNECTOR.write().unwrap() = c;
 }
 
-/// BLE service data (0xFEF3) seen by the platform's own scanner; used while `discover` runs.
-pub fn feed_ble(data: Vec<u8>) {
+pub fn set_channel_connector(c: Option<ChannelConnector>) {
+    *CHANNEL_CONNECTOR.write().unwrap() = c;
+}
+
+/// BLE service data (0xFEF3) seen by the platform's own scanner, and the address it came from if the
+/// platform can connect back to it; used while `discover` runs.
+pub fn feed_ble(data: Vec<u8>, from: Option<[u8; 6]>) {
     if let Some(tx) = BLE_FEED.lock().unwrap().as_ref() {
-        let _ = tx.send(data);
+        let _ = tx.send((data, from));
     }
 }
 
@@ -45,9 +55,23 @@ pub enum Route {
     Bluetooth { mac: [u8; 6] },
     /// TCP on the shared network (found via mDNS).
     Lan { addr: SocketAddr },
+    /// A BLE channel named in its advert (Drift on Linux): up in half a second, where Bluetooth Classic
+    /// often doesn't answer or fails its encryption.
+    BleChannel { addr: [u8; 6], psm: u16 },
     /// A trusted Drift phone, on Drift's own RFCOMM service. Android can't advertise its Bluetooth
     /// address, so we know it from when it last connected to us (trust::Store keeps it).
     DriftBluetooth { mac: [u8; 6] },
+}
+
+impl Route {
+    /// Which to try first.
+    fn rank(&self) -> u8 {
+        match self {
+            Route::Lan { .. } => 0,
+            Route::BleChannel { .. } => 1,
+            Route::Bluetooth { .. } | Route::DriftBluetooth { .. } => 2,
+        }
+    }
 }
 
 /// RFCOMM service of the Drift companion (not "NearbySharing": Google's Quick Share owns that one
@@ -93,8 +117,11 @@ impl Roster {
                 if dev.routes.contains(&route) {
                     return None;
                 }
+                if matches!(route, Route::BleChannel { .. }) {
+                    dev.routes.retain(|r| !matches!(r, Route::BleChannel { .. })); // it moved
+                }
                 dev.routes.push(route);
-                dev.routes.sort_by_key(|r| !matches!(r, Route::Lan { .. })); // LAN first
+                dev.routes.sort_by_key(Route::rank);
                 Some(NearbyEvent::Updated(dev.clone()))
             }
             None => {
@@ -129,12 +156,17 @@ pub struct Discovery {
     _mdns: mdns_sd::ServiceDaemon,
     #[cfg(windows)]
     _win: (Option<drift_platform_win::bt::BlePublisher>, Option<drift_platform_win::scan::BleScanner>),
+    /// Holds the scanner and the beacon.
+    #[cfg(target_os = "linux")]
+    bluetooth: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Discovery {
     fn drop(&mut self) {
         self._task.abort();
         let _ = self._mdns.shutdown();
+        #[cfg(target_os = "linux")]
+        self.bluetooth.abort();
         #[cfg(not(windows))]
         BLE_FEED.lock().unwrap().take();
     }
@@ -177,10 +209,22 @@ pub fn discover_with(resolver: Option<Resolver>) -> Result<(Discovery, mpsc::Unb
     };
     #[cfg(not(windows))]
     let mut ble_rx = {
-        let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx, rx) = mpsc::unbounded_channel();
         *BLE_FEED.lock().unwrap() = Some(tx);
         rx
     };
+
+    #[cfg(target_os = "linux")]
+    let bluetooth = tokio::spawn(async {
+        use drift_platform_linux::bluez;
+        // listening first: the beacon makes phones answer
+        let scanner = bluez::scan(ble::COPRESENCE_UUID16, |d| feed_ble(d, None)).await;
+        let _scanner = scanner.inspect_err(|e| tracing::warn!("BLE scanning unavailable; mDNS discovery continues: {e:#}"));
+        let _place = bluez::take_spare().await;
+        let beacon = bluez::advertise(ble::FAST_INIT_UUID16, &ble::fast_init_beacon(ble::FastInitType::Notify, true), false).await;
+        let _beacon = beacon.inspect_err(|e| tracing::warn!("BLE wake beacon unavailable; discovery continues: {e:#}"));
+        std::future::pending::<()>().await
+    });
 
     let task = tokio::spawn(async move {
         let mut roster = Roster::default();
@@ -209,15 +253,17 @@ pub fn discover_with(resolver: Option<Resolver>) -> Result<(Discovery, mpsc::Unb
                 }
                 Some(seen) = ble_rx.recv() => {
                     #[cfg(windows)]
-                    let drift_platform_win::scan::Seen::Ble { data, .. } = seen else { continue };
+                    let (drift_platform_win::scan::Seen::Ble { data, .. }, from) = (seen, None::<[u8; 6]>) else { continue };
                     #[cfg(not(windows))]
-                    let data = seen;
+                    let (data, from) = seen;
                     let Ok(d) = ble::parse_advertisement(&data) else { continue };
                     let Ok(mut info) = EndpointInfo::decode(&d.endpoint_info) else { continue };
                     let eid = String::from_utf8_lossy(&d.endpoint_id).into_owned();
-                    let route = match d.bt_mac {
-                        Some(mac) => Route::Bluetooth { mac },
-                        None => {
+                    let channel = d.psm.zip(from).map(|(psm, addr)| Route::BleChannel { addr, psm });
+                    let route = match (d.bt_mac, channel) {
+                        (_, Some(channel)) => channel,
+                        (Some(mac), None) => Route::Bluetooth { mac },
+                        (None, None) => {
                             // a trusted Drift phone: nameless, addressless advert with our hint
                             let Some((name, Some(mac))) = resolver.as_ref().and_then(|r| r(&info)) else { continue };
                             info.name = Some(name);
@@ -237,6 +283,8 @@ pub fn discover_with(resolver: Option<Resolver>) -> Result<(Discovery, mpsc::Unb
             _mdns: mdns,
             #[cfg(windows)]
             _win: win,
+            #[cfg(target_os = "linux")]
+            bluetooth,
         },
         out_rx,
     ))
@@ -271,13 +319,40 @@ async fn open_bt(mac: [u8; 6], service: &'static str, turn: Option<Arc<tokio::sy
     }).await??)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+async fn open_bt(mac: [u8; 6], service: &'static str, turn: Option<Arc<tokio::sync::OwnedSemaphorePermit>>) -> Result<drift_platform_linux::rfcomm::BtStream> {
+    use drift_platform_linux::rfcomm;
+    // As on Windows, a call can't be taken back half way: a cancelled one keeps its turn until it's over.
+    let fd = tokio::task::spawn_blocking(move || {
+        let r = rfcomm::call_blocking(mac, ble::name_uuid(service));
+        drop(turn);
+        r
+    })
+    .await??;
+    Ok(rfcomm::BtStream::new(fd)?)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 async fn open_bt(mac: [u8; 6], service: &'static str, _turn: Option<Arc<tokio::sync::OwnedSemaphorePermit>>) -> Result<tokio::net::TcpStream> {
     let connector = BT_CONNECTOR.read().unwrap().clone();
     match connector {
         Some(c) => c(mac, ble::name_uuid(service)).await,
         None => bail!("Bluetooth sending not implemented on this platform"),
     }
+}
+
+/// Open a BLE channel and get through its greeting.
+#[cfg(target_os = "android")]
+async fn open_channel(addr: [u8; 6], psm: u16) -> Result<tokio::io::DuplexStream> {
+    let connector = CHANNEL_CONNECTOR.read().unwrap().clone();
+    let Some(c) = connector else { bail!("no BLE channels on this platform") };
+    let hello = async { crate::ble_socket::connect(c(addr, psm).await?, ble::service_id_hash(crate::SERVICE_ID)).await };
+    tokio::time::timeout(Duration::from_secs(8), hello).await.map_err(|_| anyhow::anyhow!("the BLE channel didn't answer"))?
+}
+
+#[cfg(not(target_os = "android"))]
+async fn open_channel(_addr: [u8; 6], _psm: u16) -> Result<tokio::io::DuplexStream> {
+    bail!("no BLE channels on this platform")
 }
 
 /// Marks an error where the other device answered but turned the link down each time. (One that doesn't
@@ -339,7 +414,10 @@ pub async fn send_items(
     cancel: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<()> {
     let info = EndpointInfo::new_drift(our_name, crate::DEVICE_TYPE).encode();
-    let offer = drift_net::send::default_offer();
+    let mut offer = drift_net::send::default_offer();
+    if cfg!(target_os = "linux") && !platform.can_join().await {
+        offer.retain(|m| *m != drift_core::proto::connections::connection_request_frame::Medium::WifiDirect); // or a phone hosts a group for nobody
+    }
     let mut last_err = None;
     let wifi_only = local.mode.unwrap_or_else(drift_net::mode::ours) == drift_net::mode::Mode::WifiOnly;
     for route in &device.routes {
@@ -356,6 +434,10 @@ pub async fn send_items(
                 }
                 Ok(Err(e)) => Err(e.into()),
                 Err(_) => Err(anyhow::anyhow!("LAN connect timed out")),
+            },
+            Route::BleChannel { addr, psm } => match open_channel(*addr, *psm).await {
+                Ok(stream) => drift_net::send::connect(stream, &local, &info, &offer).await,
+                Err(e) => Err(e),
             },
             Route::Bluetooth { mac } | Route::DriftBluetooth { mac } => {
                 let service = if matches!(route, Route::DriftBluetooth { .. }) { DRIFT_BT_SERVICE } else { crate::SERVICE_ID };
@@ -429,6 +511,20 @@ mod tests {
         assert_eq!(d.routes, vec![lan, bt], "LAN preferred");
         assert!(r.expire(t0 + Duration::from_secs(5)).is_empty());
         assert_eq!(r.expire(t0 + LOST_AFTER), vec![NearbyEvent::Lost { endpoint_id: "ABCD".into() }]);
+    }
+
+    #[test]
+    fn a_ble_channel_comes_before_classic_and_keeps_up_with_its_address() {
+        let mut r = Roster::default();
+        let t0 = Instant::now();
+        let see = |r: &mut Roster, route| r.sighting("ABCD".into(), &info(Some("PC")), route, t0);
+        let (bt, lan) = (Route::Bluetooth { mac: [1; 6] }, Route::Lan { addr: "10.0.0.2:1234".parse().unwrap() });
+        see(&mut r, bt.clone());
+        see(&mut r, Route::BleChannel { addr: [2; 6], psm: 128 });
+        see(&mut r, lan.clone());
+        let now = Route::BleChannel { addr: [3; 6], psm: 129 };
+        let Some(NearbyEvent::Updated(d)) = see(&mut r, now.clone()) else { panic!() };
+        assert_eq!(d.routes, vec![lan, now, bt]);
     }
 
     #[test]

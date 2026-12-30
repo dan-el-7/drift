@@ -391,6 +391,13 @@ async fn stream_files(files: Vec<(PathBuf, OutgoingFile)>, from: Vec<Have>, writ
 ///
 /// Already on the network with a stock phone, Windows leaves it there: the phone can't join our Wi-Fi
 /// Direct group, and hosting one on the radio that carries the share cost the connection after 20 s.
+/// The speed to report, `moved` bytes and `took` after the last one: half of it new, or all of it when
+/// nothing was moving before (it used to creep up from 0 for seconds). The apps even it out further.
+fn speed(before: f64, moved: u64, took: Duration) -> f64 {
+    let now = moved as f64 / took.as_secs_f64().max(1e-3);
+    if before < 1.0 { now } else { 0.5 * before + 0.5 * now }
+}
+
 fn rungs_for_request(req: &nc::bandwidth_upgrade_negotiation_frame::upgrade_path_info::UpgradePathRequest, stock_on_lan: bool) -> Vec<Rung> {
     let direct_works = !(cfg!(windows) && stock_on_lan);
     let wants = |m: UpiMedium| req.mediums.contains(&(m as i32));
@@ -709,6 +716,7 @@ pub async fn run_items(
                             writer.hand_over(wr, enc);
                             fast.store(true, Ordering::Relaxed);
                             let _ = events.send(SendEvent::MediumChanged { medium: label, setup });
+                            (rate, window) = (0.0, (Instant::now(), sent.load(Ordering::Relaxed))); // another link, another speed
                         }
                         Err(e) => {
                             tracing::warn!("upgrade failed: {e:#}");
@@ -732,6 +740,7 @@ pub async fn run_items(
                         let on_ours = rung == Rung::Lan && peer_lan_ip.is_some_and(crate::upgrade::on_my_hotspot);
                         let label = if on_ours { SAME_HOTSPOT } else { rung.label() };
                         let _ = events.send(SendEvent::MediumChanged { medium: label, setup: setup.unwrap_or_default() });
+                        (rate, window) = (0.0, (Instant::now(), sent.load(Ordering::Relaxed))); // another link, another speed
                     }
                     vec![]
                 }
@@ -776,11 +785,11 @@ pub async fn run_items(
                     }
                     if session.state() == State::Streaming {
                         let s = sent.load(Ordering::Relaxed);
-                        let dt = window.0.elapsed().as_secs_f64().max(1e-3);
-                        rate = 0.8 * rate + 0.2 * ((s - window.1) as f64 / dt);
-                        let bps = rate;
+                        rate = speed(rate, s.saturating_sub(window.1), window.0.elapsed());
                         window = (Instant::now(), s);
-                        let _ = events.send(SendEvent::Progress { sent: s, total, bytes_per_sec: bps });
+                        let _ = events.send(SendEvent::Progress { sent: s, total, bytes_per_sec: rate });
+                    } else {
+                        window = (Instant::now(), sent.load(Ordering::Relaxed)); // not the wait before it starts
                     }
                     vec![]
                 }
@@ -931,6 +940,15 @@ mod hold_tests {
         assert!(g.start(t0));
         assert!(g.start(t0 + Duration::from_secs(5)), "second start keeps the first deadline");
         assert_eq!(g.poll(t0 + HoldGate::MAX, true, false).map(|r| r.1), Some("hold cap reached"));
+    }
+
+    #[test]
+    fn speed_is_right_from_the_first_moment() {
+        let half = Duration::from_millis(500);
+        let first = speed(0.0, 40_000_000, half);
+        assert_eq!(first, 80e6);
+        assert_eq!(speed(first, 40_000_000, half), 80e6);
+        assert_eq!(speed(first, 0, half), 40e6, "a pause shows within a second");
     }
 
     #[test]

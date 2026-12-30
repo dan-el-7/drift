@@ -45,10 +45,10 @@ impl Platform for WinPlatform {
         })
     }
 
-    fn join_group(&self, device_name: String, pin: String) -> BoxFuture<'_, Result<JoinedGroup>> {
+    fn join_group(&self, offer: drift_net::upgrade::GroupOffer) -> BoxFuture<'_, Result<JoinedGroup>> {
         Box::pin(async move {
             let using = InUse::new(); // from now on, no idle timer may close this phone's link
-            let link = wfd::join_group(&device_name, &pin, Duration::from_secs(30)).await?;
+            let link = wfd::join_group(&offer.device_name, &offer.pin, Duration::from_secs(30)).await?;
             // the group's gateway must never become our default route (F5): fix the port once, off
             // the transfer's path
             tokio::task::spawn_blocking(|| match routes::ensure_ignore_default_routes() {

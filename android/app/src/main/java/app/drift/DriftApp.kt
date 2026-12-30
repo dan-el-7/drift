@@ -7,6 +7,7 @@ import android.os.Bundle
 class DriftApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        P2p.closeLeftover(this)
         Drift.init(this)
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityResumed(a: Activity) { inFront = true; Drift.frontChanged() }

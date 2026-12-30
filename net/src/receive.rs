@@ -254,7 +254,14 @@ pub async fn run(
         && !single_hop
         && peer.info.as_ref().and_then(|i| i.drift_version()).is_some_and(|v| v >= 3)
         && cfg.health.lan_first_ok();
-    let ladder = drift_ladder(&cfg.ladder, peer.info.as_ref(), single_hop, step);
+    let mut ladder = drift_ladder(&cfg.ladder, peer.info.as_ref(), single_hop, step);
+    if ladder.contains(&Rung::PhoneHosted) && !platform.can_join().await {
+        ladder.retain(|r| *r != Rung::PhoneHosted);
+    }
+    // the same the other way round: a sender that can't join a direct link doesn't list it
+    if cfg!(target_os = "android") && !peer.supports(nc::connection_request_frame::Medium::WifiDirect) {
+        ladder.retain(|r| *r != Rung::PcHostedDirect);
+    }
     let direct_follows = !single_hop && ladder.iter().any(|r| !r.is_lan());
     let our_mode = local.mode.unwrap_or_else(crate::mode::ours);
     let allow = |m: Mode, l: &[Rung]| -> Vec<Rung> { l.iter().copied().filter(|r| m != Mode::WifiOnly || r.is_lan()).collect() };

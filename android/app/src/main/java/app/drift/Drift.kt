@@ -365,7 +365,7 @@ object Drift {
         runCatching { Bluetooth.advertise(app, lastAdvert) }
         if (scanning) runCatching {
             Bluetooth.stopScan(app)
-            Bluetooth.startScan(app) { data -> cmd("ble_seen", "data" to data.joinToString("") { "%02x".format(it) }) }
+            Bluetooth.startScan(app) { data, from -> cmd("ble_seen", "data" to data.joinToString("") { "%02x".format(it) }, "address" to from) }
         }
     }
 
@@ -375,7 +375,7 @@ object Drift {
         if (!on) devices.clear()
         cmd("scan", "on" to on)
         // Quick Share adverts heard over BLE go to the core (it parses them, like on Windows)
-        if (on) Bluetooth.startScan(app) { data -> cmd("ble_seen", "data" to data.joinToString("") { "%02x".format(it) }) }
+        if (on) Bluetooth.startScan(app) { data, from -> cmd("ble_seen", "data" to data.joinToString("") { "%02x".format(it) }, "address" to from) }
         else Bluetooth.stopScan(app)
     }
 
@@ -709,7 +709,7 @@ object Drift {
                 lastListen = l
                 Bluetooth.listen(app, l.first, l.second, l.third)
             }
-            "bt_connect" -> Bluetooth.connect(app, e.getString("mac"), e.getString("uuid"), e.getInt("port"), Bluetooth.hex(e.getString("token")))
+            "bt_connect" -> Bluetooth.connect(app, e.getString("mac"), e.optString("uuid"), e.optInt("psm"), e.getInt("port"), Bluetooth.hex(e.getString("token")))
             "warning" -> notice = Notice(e.optString("text"), e.optString("detail").ifEmpty { null }, lasting = true)
             "device_found" -> {
                 val d = Device(e.getString("id"), e.optString("name"), e.optString("kind"), e.optBoolean("drift"))

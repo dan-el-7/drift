@@ -2,6 +2,7 @@ package app.drift
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.net.wifi.WifiManager
 import android.net.wifi.WpsInfo
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
@@ -24,7 +25,7 @@ object P2p {
 
     /**
      * The phone hosts a Wi-Fi Direct group for a transfer (NOTES.md, "phone hosts, PC joins"): on p2p0,
-     * so the phone keeps its Wi-Fi; Android picks a non-DFS 5 GHz channel. It is a *saved* group with
+     * so the phone keeps its Wi-Fi, on that Wi-Fi's own channel when it may be ([homeChannel]). It is a *saved* group with
      * a name and passphrase fixed per install: Android asks the user the first time a device joins,
      * and lets a device that joined before back in without asking, as long as the group stays the same.
      * Several transfers may share it; it ends when the last one lets go ([unserve]).
@@ -44,6 +45,35 @@ object P2p {
         val name = prefs.getString("p2p_ssid", null) ?: "DIRECT-${pick(2)}-Drift".also { prefs.edit().putString("p2p_ssid", it).apply() }
         val pass = prefs.getString("p2p_pass", null) ?: pick(20).also { prefs.edit().putString("p2p_pass", it).apply() }
         return name to pass
+    }
+
+    /**
+     * The channel (MHz) of the phone's own Wi-Fi, if a group may run there: 5 GHz without radar. One channel for
+     * both, or the radio keeps switching between them and both suffer (30 Dec 2026: group on 5240, Wi-Fi on 5220,
+     * and the phone's own Wi-Fi went dead).
+     */
+    private fun homeChannel(ctx: Context): Int? {
+        @Suppress("DEPRECATION") // the replacement needs a network callback; the channel isn't hidden here
+        val f = ctx.getSystemService(WifiManager::class.java)?.connectionInfo?.frequency ?: return null
+        return f.takeIf { it in 5180..5240 || it in 5745..5825 }
+    }
+
+    /**
+     * Android keeps a group up when the app that made it is killed, and the phone goes on hosting for nobody.
+     * Called as the app starts: nothing of ours can be in use yet.
+     */
+    fun closeLeftover(ctx: Context) {
+        val ssid = ctx.getSharedPreferences("drift", Context.MODE_PRIVATE).getString("p2p_ssid", null) ?: return // never hosted
+        val mgr = ctx.getSystemService(WifiP2pManager::class.java) ?: return
+        val ch = hostCh ?: mgr.initialize(ctx, Looper.getMainLooper(), null)?.also { hostCh = it } ?: return
+        runCatching { // without the permission there's nothing to see or close
+            mgr.requestGroupInfo(ch) { g ->
+                if (g != null && g.isGroupOwner && g.networkName == ssid && serving.isEmpty()) {
+                    Log.i(TAG, "closing a group left over from before")
+                    mgr.removeGroup(ch, null)
+                }
+            }
+        }
     }
 
     fun serve(ctx: Context, req: Long, reply: (Creds?, String?) -> Unit) {
@@ -73,19 +103,21 @@ object P2p {
             }
         }
         var busy = 0
+        var home = homeChannel(ctx)
         fun create() {
             val cfg = WifiP2pConfig.Builder()
                 .setNetworkName(ssid)
                 .setPassphrase(pass)
-                .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)
+                .apply { home?.let { setGroupOperatingFrequency(it) } ?: setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ) }
                 .enablePersistentMode(true)
                 .build()
             mgr.createGroup(ch, cfg, object : WifiP2pManager.ActionListener {
-                override fun onSuccess() { log("createGroup ok"); waitForGroup(0) }
+                override fun onSuccess() { log("createGroup ok, asked for ${home ?: "5 GHz"}"); waitForGroup(0) }
                 override fun onFailure(r: Int) {
                     log("createGroup failed $r")
                     // BUSY right after another group closed, or while Android is scanning: it passes
                     if (r == WifiP2pManager.BUSY && busy++ < 3) { main.postDelayed({ create() }, 700); return }
+                    if (home != null) { home = null; create(); return } // that channel was refused: any 5 GHz one
                     serving -= req; reply(null, "couldn't start a Wi-Fi Direct group ($r)") }
             })
         }

@@ -77,34 +77,41 @@ pub extern "system" fn Java_app_drift_Core_stop<'l>(_env: JNIEnv<'l>, _this: JOb
 /// (all zeros = the Bluetooth connect failed), and pumps bytes both ways.
 pub(crate) fn install_bt_connector(emit: crate::Emit) {
     use std::sync::Arc;
-    use tokio::io::AsyncReadExt;
+    let mac_text = |mac: &[u8; 6]| mac.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(":");
+    let classic = emit.clone();
     let c: drift_app::nearby::BtConnector = Arc::new(move |mac: [u8; 6], uuid: [u8; 16]| {
-        let emit = emit.clone();
-        Box::pin(async move {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-            let port = l.local_addr()?.port();
-            let token: [u8; 16] = rand::random();
-            let hex = |b: &[u8], sep: &str| b.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(sep);
-            emit.send(serde_json::json!({
-                "t": "bt_connect", "mac": hex(&mac, ":"), "uuid": drift_core::ble::uuid_string(&uuid),
-                "port": port, "token": hex(&token, ""),
-            }));
-            let (mut s, peer) = tokio::time::timeout(std::time::Duration::from_secs(25), l.accept())
-                .await
-                .map_err(|_| anyhow::anyhow!("Bluetooth connect timed out"))??;
-            anyhow::ensure!(peer.ip().is_loopback(), "bridge from {peer}");
-            let mut got = [0u8; 16];
-            tokio::time::timeout(std::time::Duration::from_secs(5), s.read_exact(&mut got))
-                .await
-                .map_err(|_| anyhow::anyhow!("Bluetooth bridge sent no token"))??;
-            anyhow::ensure!(got != [0u8; 16], "Bluetooth connect failed");
-            anyhow::ensure!(got == token, "Bluetooth bridge: wrong token");
-            let _ = s.set_nodelay(true);
-            tracing::info!(port, "bluetooth bridged");
-            Ok(s)
-        })
+        let what = serde_json::json!({ "t": "bt_connect", "mac": mac_text(&mac), "uuid": drift_core::ble::uuid_string(&uuid) });
+        Box::pin(bridge(classic.clone(), what))
     });
     drift_app::nearby::set_bt_connector(Some(c));
+    let c: drift_app::nearby::ChannelConnector = Arc::new(move |addr: [u8; 6], psm: u16| {
+        Box::pin(bridge(emit.clone(), serde_json::json!({ "t": "bt_connect", "mac": mac_text(&addr), "psm": psm })))
+    });
+    drift_app::nearby::set_channel_connector(Some(c));
+}
+
+/// Ask the app for a link, and wait for it at a one-shot loopback port.
+async fn bridge(emit: crate::Emit, mut what: serde_json::Value) -> anyhow::Result<tokio::net::TcpStream> {
+    use tokio::io::AsyncReadExt;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = l.local_addr()?.port();
+    let token: [u8; 16] = rand::random();
+    what["port"] = port.into();
+    what["token"] = token.iter().map(|x| format!("{x:02X}")).collect::<String>().into();
+    emit.send(what);
+    let (mut s, peer) = tokio::time::timeout(std::time::Duration::from_secs(25), l.accept())
+        .await
+        .map_err(|_| anyhow::anyhow!("Bluetooth connect timed out"))??;
+    anyhow::ensure!(peer.ip().is_loopback(), "bridge from {peer}");
+    let mut got = [0u8; 16];
+    tokio::time::timeout(std::time::Duration::from_secs(5), s.read_exact(&mut got))
+        .await
+        .map_err(|_| anyhow::anyhow!("Bluetooth bridge sent no token"))??;
+    anyhow::ensure!(got != [0u8; 16], "Bluetooth connect failed");
+    anyhow::ensure!(got == token, "Bluetooth bridge: wrong token");
+    let _ = s.set_nodelay(true);
+    tracing::info!(port, "bluetooth bridged");
+    Ok(s)
 }
 
 /// The phone's own Bluetooth "port": the core tells the app what to advertise (`bt_advertise`,

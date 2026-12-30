@@ -77,6 +77,14 @@ pub fn regular_advertisement(
     Ok(out)
 }
 
+/// Add the BLE channel a sender may connect to (`BleExtraFields`: a mask, then the PSM). Only for adverts with
+/// room, i.e. extended ones; those who don't know it ignore what follows the device token.
+pub fn with_psm(mut advertisement: Vec<u8>, psm: u16) -> Vec<u8> {
+    advertisement.push(0x01);
+    advertisement.extend_from_slice(&psm.to_be_bytes());
+    advertisement
+}
+
 /// Java `UUID.nameUUIDFromBytes` (MD5, version 3), used for the RFCOMM service.
 pub fn name_uuid(name: &str) -> [u8; 16] {
     use md5::{Digest as _, Md5};
@@ -114,6 +122,15 @@ mod tests {
         let len = u32::from_be_bytes(adv[4..8].try_into().unwrap()) as usize;
         assert_eq!(len, 1 + 3 + 4 + 1 + 20 + 6 + 1 + 1);
         assert_eq!(adv.len(), 8 + len + 2);
+    }
+
+    #[test]
+    fn a_ble_channel_is_read_back_from_the_advert() {
+        let adv = regular_advertisement("NearbySharing", b"ABCD", &[0; 20], [0; 6]).unwrap();
+        let plain = parse_advertisement(&adv).unwrap();
+        assert_eq!((plain.psm, plain.bt_mac), (None, None));
+        assert_eq!(parse_advertisement(&with_psm(adv.clone(), 0x80)).unwrap().psm, Some(0x80));
+        assert_eq!(parse_advertisement(&[&adv[..], &[2, 0, 0x80]].concat()).unwrap().psm, None, "another field");
     }
 
     #[test]
@@ -162,6 +179,8 @@ pub struct Discovered {
     pub endpoint_info: Vec<u8>,
     /// Bluetooth Classic address (MSB first) when the advertisement carries one.
     pub bt_mac: Option<[u8; 6]>,
+    /// A BLE channel (L2CAP PSM) it takes connections on; see `with_psm`.
+    pub psm: Option<u16>,
 }
 
 fn take<'a>(b: &mut &'a [u8], n: usize) -> crate::Result<&'a [u8]> {
@@ -202,7 +221,12 @@ pub fn parse_advertisement(data: &[u8]) -> crate::Result<Discovered> {
         let m: [u8; 6] = take(&mut p, 6)?.try_into().unwrap();
         (m != [0; 6]).then_some(m)
     };
-    Ok(Discovered { endpoint_id, endpoint_info, bt_mac })
+    // after the device token, if anything: a mask of extra fields, the PSM first
+    let psm = match b {
+        [_, _, mask, hi, lo, ..] if mask & 1 != 0 => Some(u16::from_be_bytes([*hi, *lo])).filter(|p| *p != 0),
+        _ => None,
+    };
+    Ok(Discovered { endpoint_id, endpoint_info, bt_mac, psm })
 }
 
 /// Decode a Nearby "Bluetooth device name" (base64 of PCP | endpoint id |
@@ -224,7 +248,7 @@ pub fn parse_bluetooth_name(name: &str) -> crate::Result<Discovered> {
     take(&mut p, 6)?; // reserved
     let info_len = take(&mut p, 1)?[0] as usize;
     let endpoint_info = take(&mut p, info_len)?.to_vec();
-    Ok(Discovered { endpoint_id, endpoint_info, bt_mac: None })
+    Ok(Discovered { endpoint_id, endpoint_info, bt_mac: None, psm: None })
 }
 
 #[cfg(test)]

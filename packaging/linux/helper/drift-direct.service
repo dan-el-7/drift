@@ -1,0 +1,30 @@
+[Unit]
+Description=Drift: direct Wi-Fi links to phones
+Documentation=https://github.com/dan-el-7/drift
+
+[Service]
+Type=dbus
+BusName=io.github.dan_el_7.Drift.Direct
+ExecStart=@BIN@
+# It only talks to the system bus.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateNetwork=no
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

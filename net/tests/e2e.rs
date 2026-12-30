@@ -474,7 +474,7 @@ impl drift_net::Platform for Loopback {
             Ok(drift_net::upgrade::HostedGroup { ssid: "DIRECT-test".into(), password: "12345678".into(), ip: std::net::Ipv4Addr::LOCALHOST, device_name: Some("test".into()), frequency: 5180, guard: Box::new(()) })
         })
     }
-    fn join_group(&self, _name: String, _pin: String) -> drift_net::upgrade::BoxFuture<'_, anyhow::Result<drift_net::upgrade::JoinedGroup>> {
+    fn join_group(&self, _offer: drift_net::upgrade::GroupOffer) -> drift_net::upgrade::BoxFuture<'_, anyhow::Result<drift_net::upgrade::JoinedGroup>> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { Ok(drift_net::upgrade::JoinedGroup { remote_ip: "127.0.0.1".into(), local_ip: "127.0.0.1".into(), guard: Box::new(()) }) })
     }
@@ -590,7 +590,7 @@ impl drift_net::Platform for Late {
     fn host_group(&self) -> drift_net::upgrade::BoxFuture<'_, anyhow::Result<drift_net::upgrade::HostedGroup>> {
         Loopback(Default::default()).host_group_owned()
     }
-    fn join_group(&self, _name: String, _pin: String) -> drift_net::upgrade::BoxFuture<'_, anyhow::Result<drift_net::upgrade::JoinedGroup>> {
+    fn join_group(&self, _offer: drift_net::upgrade::GroupOffer) -> drift_net::upgrade::BoxFuture<'_, anyhow::Result<drift_net::upgrade::JoinedGroup>> {
         Box::pin(async {
             tokio::time::sleep(self.0).await;
             Ok(drift_net::upgrade::JoinedGroup { remote_ip: "127.0.0.1".into(), local_ip: "127.0.0.1".into(), guard: Box::new(()) })
@@ -606,7 +606,7 @@ impl Loopback {
 /// The direct link can't be joined at first.
 struct SecondTime(std::sync::atomic::AtomicU32);
 impl drift_net::Platform for SecondTime {
-    fn join_group(&self, _name: String, _pin: String) -> drift_net::upgrade::BoxFuture<'_, anyhow::Result<drift_net::upgrade::JoinedGroup>> {
+    fn join_group(&self, _offer: drift_net::upgrade::GroupOffer) -> drift_net::upgrade::BoxFuture<'_, anyhow::Result<drift_net::upgrade::JoinedGroup>> {
         let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
             anyhow::ensure!(n >= 1, "not found");
@@ -673,7 +673,7 @@ async fn tried_again(tag: &str, platform: Arc<dyn drift_net::Platform>) {
 /// A link kept from the last share: joined at once, but dead until it's really closed.
 struct Stale(std::sync::atomic::AtomicBool);
 impl drift_net::Platform for Stale {
-    fn join_group(&self, _name: String, _pin: String) -> drift_net::upgrade::BoxFuture<'_, anyhow::Result<drift_net::upgrade::JoinedGroup>> {
+    fn join_group(&self, _offer: drift_net::upgrade::GroupOffer) -> drift_net::upgrade::BoxFuture<'_, anyhow::Result<drift_net::upgrade::JoinedGroup>> {
         let ip = if self.0.load(std::sync::atomic::Ordering::SeqCst) { "127.0.0.1" } else { "192.0.2.1" /* goes nowhere */ };
         Box::pin(async move { Ok(drift_net::upgrade::JoinedGroup { remote_ip: ip.into(), local_ip: ip.into(), guard: Box::new(()) }) })
     }

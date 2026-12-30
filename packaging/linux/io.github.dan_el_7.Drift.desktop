@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Drift
+GenericName=File Sharing
+Comment=Send files to and from Android phones
+Exec=drift-gtk %F
+Icon=io.github.dan_el_7.Drift
+Terminal=false
+Categories=Network;FileTransfer;GTK;
+Keywords=quick share;nearby;android;phone;transfer;bluetooth;wifi;
+StartupNotify=true
+StartupWMClass=io.github.dan_el_7.Drift

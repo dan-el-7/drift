@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["app", "cli", "core", "design", "ffi", "net", "platform-win"]
+members = ["app", "cli", "core", "design", "direct-helper", "ffi", "net", "platform-linux", "platform-win", "ui/linux"]
+# The Linux app needs GTK: a plain `cargo build` or `cargo test` leaves it out (use `-p drift-linux`).
+default-members = ["app", "cli", "core", "design", "direct-helper", "ffi", "net", "platform-linux", "platform-win"]
 
 # Phone builds while developing: optimised (the crypto is slow unoptimised), quick to rebuild.
 [profile.android-dev]

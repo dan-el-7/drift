@@ -95,6 +95,18 @@ pub struct HostedGroup {
     pub guard: Guard,
 }
 
+/// What a host says about its Wi-Fi Direct group. Windows finds the host by its device name and pairs with it;
+/// Linux joins with the group's own name, passphrase and channel.
+#[derive(Clone, Debug, Default)]
+pub struct GroupOffer {
+    pub device_name: String,
+    pub pin: String,
+    pub ssid: String,
+    pub password: String,
+    /// MHz, or 0 if it wasn't said.
+    pub frequency: i32,
+}
+
 pub struct JoinedGroup {
     pub remote_ip: String,
     /// Our address on the group (for the reverse connection, see `offer_reverse`).
@@ -129,7 +141,11 @@ pub trait Platform: Send + Sync + 'static {
     fn host_group(&self) -> BoxFuture<'_, Result<HostedGroup>> {
         Box::pin(async { bail!("hosting a Wi-Fi Direct group is not supported on this platform") })
     }
-    fn join_group(&self, _device_name: String, _pin: String) -> BoxFuture<'_, Result<JoinedGroup>> {
+    /// Can this device join a group someone else hosts? If not, nobody is asked to host one for us.
+    fn can_join(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async { true })
+    }
+    fn join_group(&self, _offer: GroupOffer) -> BoxFuture<'_, Result<JoinedGroup>> {
         Box::pin(async { bail!("joining a Wi-Fi Direct group is not supported on this platform") })
     }
     /// Join a network the other device hosts (WIFI_HOTSPOT credentials), as a plain client.
@@ -960,7 +976,13 @@ pub(crate) async fn join_group_only(platform: &dyn Platform, info: &Upi) -> Resu
     let creds: WifiDirectCredentials = info.wifi_direct_credentials.clone().ok_or_else(|| anyhow!("no Wi-Fi Direct credentials"))?;
     let t0 = Instant::now();
     let joined = platform
-        .join_group(creds.device_name.clone().unwrap_or_default(), creds.pin.clone().unwrap_or_default())
+        .join_group(GroupOffer {
+            device_name: creds.device_name.unwrap_or_default(),
+            pin: creds.pin.unwrap_or_default(),
+            ssid: creds.ssid.unwrap_or_default(),
+            password: creds.password.unwrap_or_default(),
+            frequency: creds.frequency.unwrap_or(0).max(0),
+        })
         .await?;
     tracing::info!(took = ?t0.elapsed(), remote = %joined.remote_ip, local = %joined.local_ip, "joined the peer's Wi-Fi Direct group");
     Ok(joined)

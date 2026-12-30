@@ -95,10 +95,17 @@ enum Cmd {
     },
     /// Trust the device on the other side of this share (it proved its Drift key in the session).
     Trust { share: u64 },
+    /// Can this PC join direct links? Answered with a `direct` event (Linux: it takes a helper).
+    DirectCheck,
     /// Forget a trusted device (by key id).
     Untrust { id: String },
     /// BLE 0xFEF3 service data (hex) heard by the platform's scanner (Android).
-    BleSeen { data: String },
+    BleSeen {
+        data: String,
+        /// The advertiser's address, to connect to its BLE channel.
+        #[serde(default)]
+        address: Option<String>,
+    },
     /// The app joined (net = Android network handle) or couldn't join (error) a `wifi_join`.
     WifiJoined {
         req: u64,
@@ -451,6 +458,16 @@ async fn run(mut cfg: drift_app::Config, mut cmds: mpsc::UnboundedReceiver<Cmd>,
                     }
                 }
             }
+            Cmd::DirectCheck => {
+                #[cfg(target_os = "linux")]
+                {
+                    let sh = sh.clone();
+                    tokio::spawn(async move {
+                        let s = drift_app::direct_status().await;
+                        sh.emit.send(json!({ "t": "direct", "state": s }));
+                    });
+                }
+            }
             Cmd::Scan { on: false } => {
                 #[cfg(windows)]
                 {
@@ -533,9 +550,9 @@ async fn run(mut cfg: drift_app::Config, mut cmds: mpsc::UnboundedReceiver<Cmd>,
                 #[cfg(not(target_os = "android"))]
                 let _ = (conn, fd, error);
             }
-            Cmd::BleSeen { data } => {
+            Cmd::BleSeen { data, address } => {
                 if let Some(b) = trust::unhex(&data) {
-                    nearby::feed_ble(b);
+                    nearby::feed_ble(b, address.as_deref().and_then(trust::parse_mac));
                 }
             }
             Cmd::Untrust { id } => {
@@ -1051,6 +1068,14 @@ mod trust {
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
 
+    /// Linux: `$XDG_DATA_HOME/drift` (~/.local/share/drift).
+    #[cfg(target_os = "linux")]
+    pub fn data_dir() -> PathBuf {
+        let abs = |k: &str| std::env::var_os(k).map(PathBuf::from).filter(|p| p.is_absolute());
+        abs("XDG_DATA_HOME").or_else(|| abs("HOME").map(|h| h.join(".local/share"))).map(|d| d.join("drift")).unwrap_or_else(std::env::temp_dir)
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub fn data_dir() -> PathBuf {
         std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("Drift")).unwrap_or_else(std::env::temp_dir)
     }
@@ -1073,7 +1098,7 @@ mod trust {
     }
 
     /// Load this install's key, or make one. The secret is stored encrypted to the Windows user
-    /// (DPAPI); if it can't be read it's replaced (trusted peers then need to re-trust us).
+    /// (DPAPI), on Linux in a file only this user can read, like an SSH key; if it can't be read it's replaced (trusted peers then need to re-trust us).
     pub fn device_key(dir: &Path) -> Option<DeviceKey> {
         let path = dir.join("device.key");
         if let Ok(stored) = std::fs::read(&path)
@@ -1084,7 +1109,7 @@ mod trust {
         let k = DeviceKey::generate();
         let _ = std::fs::create_dir_all(dir);
         match protect(&k.secret()) {
-            Some(p) if std::fs::write(&path, &p).is_ok() => Some(k),
+            Some(p) if write_private(&path, &p).is_ok() => Some(k),
             _ => {
                 tracing::warn!("couldn't store the device key; trust is off this session");
                 None
@@ -1100,13 +1125,38 @@ mod trust {
     fn unprotect(b: &[u8]) -> Option<Vec<u8>> {
         drift_platform_win::protect::unprotect(b).ok()
     }
-    #[cfg(not(windows))]
-    fn protect(_: &[u8]) -> Option<Vec<u8>> {
-        None // Linux: Secret Service (milestone 4)
+    #[cfg(target_os = "linux")]
+    fn protect(b: &[u8]) -> Option<Vec<u8>> {
+        Some(b.to_vec()) // the file's permissions protect it (write_private)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    fn unprotect(b: &[u8]) -> Option<Vec<u8>> {
+        Some(b.to_vec())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    fn protect(_: &[u8]) -> Option<Vec<u8>> {
+        None // Android keeps the key itself (device_secret)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     fn unprotect(_: &[u8]) -> Option<Vec<u8>> {
         None
+    }
+
+    /// Never readable by anyone else, not even for a moment: written aside with 0600, then moved in place.
+    #[cfg(unix)]
+    fn write_private(path: &Path, b: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp = path.with_extension("tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(b)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    }
+    #[cfg(not(unix))]
+    fn write_private(path: &Path, b: &[u8]) -> std::io::Result<()> {
+        std::fs::write(path, b)
     }
 
     #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1214,6 +1264,20 @@ mod tests {
     }
 
     use super::*;
+
+    /// Without a saved key there's no trust, so "Always accept" can't work.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_device_key_survives_a_restart_and_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("drift-key-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = super::trust::device_key(&dir).expect("a key");
+        let again = super::trust::device_key(&dir).expect("the same key");
+        assert_eq!(first.public(), again.public());
+        assert_eq!(std::fs::metadata(dir.join("device.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn commands_parse() {

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- the Android icon's shapes (ic_drop.xml), on the rounded square Windows uses -->
+  <rect x="12" y="12" width="104" height="104" rx="23"/>
+  <g fill="#fff" transform="translate(64 64) scale(1.4444) translate(-54 -54)">
+    <circle cx="54" cy="54" r="12"/>
+    <circle cx="70" cy="62.5" r="4.5"/>
+  </g>
+</svg>

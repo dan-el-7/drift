@@ -40,6 +40,8 @@ pub fn bt_incoming(stream: tokio::net::TcpStream, peer: String) {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+mod ble_socket;
 pub mod diagnostics;
 pub mod nearby;
 
@@ -98,6 +100,18 @@ pub struct Service {
     _mdns: Option<mdns_sd::ServiceDaemon>,
     #[cfg(windows)]
     _bt: Option<(drift_platform_win::bt::RfcommServer, drift_platform_win::bt::BlePublisher)>,
+    #[cfg(target_os = "linux")]
+    bt: LinuxBt,
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxBt {
+    /// Dropped in this order: BlueZ can't put the adapter back while it still has our adverts.
+    on: Option<(drift_platform_linux::bluez::Publisher, Option<drift_platform_linux::bluez::Spare>, drift_platform_linux::bluez::RfcommServer)>,
+    _channel: Option<drift_platform_linux::l2cap::Listener>,
+    /// There was no usable adapter when we started (not: there was one, and something else went wrong).
+    was_off: bool,
+    power: drift_platform_linux::bluez::Power,
 }
 
 impl Service {
@@ -108,6 +122,10 @@ impl Service {
         if let Some((_, ble)) = &self._bt {
             return !ble.is_running();
         }
+        // Bluetooth was switched on after we started, or bluetoothd restarted
+        #[cfg(target_os = "linux")]
+        return self.bt.power.is_on() && self.bt.on.as_ref().map_or(self.bt.was_off, |(ble, ..)| !ble.is_running());
+        #[cfg(not(target_os = "linux"))]
         false
     }
 
@@ -124,6 +142,12 @@ pub fn set_platform(p: Option<Arc<dyn Platform>>) {
     *PLATFORM.write().unwrap() = p;
 }
 
+/// ready | missing | old | unsupported | off
+#[cfg(target_os = "linux")]
+pub async fn direct_status() -> &'static str {
+    drift_platform_linux::direct::status().await.name()
+}
+
 pub fn platform() -> Arc<dyn Platform> {
     if let Some(p) = PLATFORM.read().unwrap().clone() {
         return p;
@@ -132,7 +156,11 @@ pub fn platform() -> Arc<dyn Platform> {
     {
         Arc::new(drift_platform_win::WinPlatform)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(drift_platform_linux::direct::LinuxPlatform)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Arc::new(drift_net::NoPlatform)
     }
@@ -373,7 +401,56 @@ impl Service {
                 }
             }
         };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        let mut ble_rx;
+        #[cfg(target_os = "linux")]
+        let (bt, bt_rx, mut ble_desc) = {
+            use drift_platform_linux::bluez;
+            let (bt_tx, bt_rx) = mpsc::unbounded_channel();
+            let (ble_tx, rx) = mpsc::unbounded_channel();
+            ble_rx = rx;
+            let power = bluez::watch_power();
+            let mut was_off = false;
+            let mut channel = None;
+            let mut for_drift = None;
+            let r = async {
+                let adapter = bluez::adapter().await.inspect_err(|_| was_off = true)?;
+                let rfcomm = bluez::serve(drift_core::ble::name_uuid(SERVICE_ID), SERVICE_ID, bt_tx).await?;
+                let (adv, desc) = if cfg.trusted_only {
+                    (drift_core::ble::fast_advertisement(&eid, &info.encode())?, "Drift hint only")
+                } else if adapter.extended_adv {
+                    channel = drift_platform_linux::l2cap::listen(adapter.mac, ble_tx).inspect_err(|e| tracing::warn!("no BLE channel: {e}")).ok();
+                    let adv = |service, mac| drift_core::ble::regular_advertisement(service, &eid, &info.encode(), mac);
+                    match &channel {
+                        // Given a Classic address, Quick Share tries that three times first: up to 20 s, as
+                        // calls from phones often don't land here (NOTES, "Linux Bluetooth"). So it only gets
+                        // the channel. Drift 0.2 on phones and Windows needs the address: a second advert has
+                        // it, under a service only Drift looks at.
+                        Some(c) => {
+                            for_drift = Some(adv(nearby::DRIFT_BT_SERVICE, adapter.mac)?);
+                            (drift_core::ble::with_psm(adv(SERVICE_ID, [0; 6])?, c.psm), "extended (named, BLE channel)")
+                        }
+                        None => (adv(SERVICE_ID, adapter.mac)?, "extended (named)"),
+                    }
+                } else {
+                    // Old adapters: 17-byte endpoint info, no name.
+                    let hidden = EndpointInfo { visible: false, name: None, ..info.clone() };
+                    (drift_core::ble::fast_advertisement(&eid, &hidden.encode())?, "legacy (unnamed)")
+                };
+                let ble = bluez::advertise(drift_core::ble::COPRESENCE_UUID16, &adv, channel.is_some()).await?;
+                let spare = for_drift.map(|adv| bluez::advertise_spare(drift_core::ble::COPRESENCE_UUID16, adv));
+                anyhow::Ok(((ble, spare, rfcomm), desc.to_string()))
+            }
+            .await;
+            match r {
+                Ok((on, desc)) => (LinuxBt { on: Some(on), _channel: channel, was_off, power }, Some(bt_rx), Some(desc)),
+                Err(e) => {
+                    let _ = events.send(ServiceEvent::Warning(format!("Bluetooth unavailable: {e:#}")));
+                    (LinuxBt { on: None, _channel: None, was_off, power }, None, None)
+                }
+            }
+        };
+        #[cfg(not(any(windows, target_os = "linux")))]
         let (bt_rx, mut ble_desc): (Option<mpsc::UnboundedReceiver<()>>, Option<String>) = (None, None);
 
         // App-run Bluetooth (Android): a short, nameless advert. No address (Android won't give an
@@ -413,7 +490,28 @@ impl Service {
             let mut bt_rx = bt_rx;
             let mut ext_rx = ext_rx;
             loop {
+                #[cfg(target_os = "linux")]
+                let on_ble = ble_rx.recv();
+                #[cfg(not(target_os = "linux"))]
+                let on_ble = std::future::pending::<Option<(tokio::net::TcpStream, String)>>();
                 tokio::select! {
+                    Some((channel, peer)) = on_ble => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let (local, cfg, platform, health, ev, shares) = (local.clone(), cfg.clone(), platform.clone(), health.clone(), ev.clone(), shares.clone());
+                            tokio::spawn(async move {
+                                let hello = ble_socket::accept(channel, drift_core::ble::service_id_hash(SERVICE_ID));
+                                match tokio::time::timeout(std::time::Duration::from_secs(10), hello).await {
+                                    // not a Classic address: `peer` must not be taken for one
+                                    Ok(Ok(stream)) => spawn_share(stream, Bootstrap::Bluetooth, format!("BLE {peer}"), local, cfg, platform, health, ev, shares),
+                                    Ok(Err(e)) => tracing::warn!("BLE channel: {e:#}"),
+                                    Err(_) => tracing::warn!("BLE channel: the caller said nothing"),
+                                }
+                            });
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = (channel, peer);
+                    }
                     Some((stream, peer)) = async { match ext_rx.as_mut() { Some(r) => r.recv().await, None => std::future::pending().await } } => {
                         spawn_share(stream, Bootstrap::Bluetooth, peer, local.clone(), cfg.clone(), platform.clone(), health.clone(), ev.clone(), shares.clone());
                     }
@@ -434,7 +532,9 @@ impl Service {
                                 Err(e) => { let _ = ev.send(ServiceEvent::Warning(format!("Bluetooth bridge: {e:#}"))); }
                             }
                         }
-                        #[cfg(not(windows))]
+                        #[cfg(target_os = "linux")]
+                        spawn_share(s.0, Bootstrap::Bluetooth, s.1, local.clone(), cfg.clone(), platform.clone(), health.clone(), ev.clone(), shares.clone());
+                        #[cfg(not(any(windows, target_os = "linux")))]
                         let _: () = s;
                     }
                 }
@@ -449,6 +549,8 @@ impl Service {
                 _mdns: mdns,
                 #[cfg(windows)]
                 _bt: bt,
+                #[cfg(target_os = "linux")]
+                bt,
             },
             rx,
         ))

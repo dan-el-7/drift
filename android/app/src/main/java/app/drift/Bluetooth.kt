@@ -25,7 +25,7 @@ import java.util.UUID
  * does the radio work and the Rust core does the protocol:
  *  - while looking for devices, Quick Share adverts (0xFEF3 service data) go to the core, which
  *    parses them like the Windows scanner does (a PC's named advert carries its Bluetooth address);
- *  - when the core wants an RFCOMM link (`bt_connect`), we connect, dial its one-shot loopback
+ *  - when the core wants a link (`bt_connect`: a BLE channel if the PC offers one, else RFCOMM), we connect, dial its one-shot loopback
  *    port, write its token, and pump bytes both ways.
  */
 @SuppressLint("MissingPermission") // asked for in MainActivity; every call is guarded
@@ -36,12 +36,18 @@ object Bluetooth {
 
     private fun adapter(ctx: Context) = ctx.getSystemService(BluetoothManager::class.java)?.adapter
 
-    fun startScan(ctx: Context, onAdvert: (ByteArray) -> Unit) {
+    /** Who advertised, by address: a BLE channel is opened on the very device the scan saw. */
+    private val heard = java.util.concurrent.ConcurrentHashMap<String, android.bluetooth.BluetoothDevice>()
+
+    fun startScan(ctx: Context, onAdvert: (ByteArray, String) -> Unit) {
         if (callback != null) return
+        heard.clear()
         val scanner = runCatching { adapter(ctx)?.bluetoothLeScanner }.getOrNull() ?: return
         val cb = object : ScanCallback() {
             override fun onScanResult(type: Int, r: ScanResult) {
-                r.scanRecord?.getServiceData(COPRESENCE)?.let(onAdvert)
+                val data = r.scanRecord?.getServiceData(COPRESENCE) ?: return
+                heard[r.device.address] = r.device
+                onAdvert(data, r.device.address)
             }
             override fun onBatchScanResults(rs: MutableList<ScanResult>) = rs.forEach { onScanResult(0, it) }
             override fun onScanFailed(code: Int) { Log.w(TAG, "scan failed $code") }
@@ -62,13 +68,14 @@ object Bluetooth {
         runCatching { adapter(ctx)?.bluetoothLeScanner?.stopScan(cb) }
     }
 
-    /** Open RFCOMM to [mac] and bridge it to the core's loopback [port]. */
-    fun connect(ctx: Context, mac: String, uuid: String, port: Int, token: ByteArray) {
+    /** Open a BLE channel ([psm]) or RFCOMM ([uuid]) to [mac] and bridge it to the core's loopback [port]. */
+    fun connect(ctx: Context, mac: String, uuid: String, psm: Int, port: Int, token: ByteArray) {
         Thread({
             val bt: BluetoothSocket? = runCatching {
                 val a = adapter(ctx) ?: error("no Bluetooth")
                 runCatching { a.cancelDiscovery() }
-                val s = a.getRemoteDevice(mac).createInsecureRfcommSocketToServiceRecord(UUID.fromString(uuid))
+                val s = if (psm > 0) (heard[mac] ?: a.getRemoteDevice(mac)).createInsecureL2capChannel(psm)
+                else a.getRemoteDevice(mac).createInsecureRfcommSocketToServiceRecord(UUID.fromString(uuid))
                 s.connect()
                 s
             }.onFailure { Log.w(TAG, "connect $mac: $it") }.getOrNull()
@@ -81,7 +88,7 @@ object Bluetooth {
                 return@Thread
             }
             runCatching { local.getOutputStream().write(token); local.getOutputStream().flush() }
-            Log.i(TAG, "bridged $mac")
+            Log.i(TAG, if (psm > 0) "bridged a BLE channel" else "bridged RFCOMM")
             pump(bt.inputStream, local.getOutputStream()) { runCatching { bt.close() }; runCatching { local.close() } }
             pump(local.getInputStream(), bt.outputStream) { runCatching { bt.close() }; runCatching { local.close() } }
         }, "drift-bt-connect").start()

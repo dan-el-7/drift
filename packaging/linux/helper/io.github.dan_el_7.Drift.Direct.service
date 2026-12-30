@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=io.github.dan_el_7.Drift.Direct
+Exec=@BIN@
+User=root
+SystemdService=drift-direct.service

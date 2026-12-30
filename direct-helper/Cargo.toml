@@ -1,0 +1,13 @@
+[package]
+name = "drift-direct"
+version = "0.3.0"
+edition = "2024"
+description = "Drift's Wi-Fi Direct helper for Linux (a small system service)"
+
+# On its own, with nothing from the rest of Drift: it runs as root, and one static build has to fit every
+# distribution. Empty on other systems, so the workspace builds there too.
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow = "1.0.104"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "time", "sync", "macros"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }

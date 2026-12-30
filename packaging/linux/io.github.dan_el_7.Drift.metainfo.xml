@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.dan_el_7.Drift</id>
+  <name>Drift</name>
+  <summary>Send files to and from Android phones</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <developer id="io.github.dan_el_7"><name>dan-el-7</name></developer>
+  <description>
+    <p>Drift sends files between your PC and Android phones. It speaks Quick Share, so phones need nothing installed.</p>
+    <p>With Drift on the phone too, files can go over a direct Wi-Fi link between the two, and trusted devices don't have to ask each time.</p>
+  </description>
+  <launchable type="desktop-id">io.github.dan_el_7.Drift.desktop</launchable>
+  <url type="homepage">https://github.com/dan-el-7/drift</url>
+  <url type="bugtracker">https://github.com/dan-el-7/drift/issues</url>
+  <url type="vcs-browser">https://github.com/dan-el-7/drift</url>
+  <provides><binary>drift-gtk</binary></provides>
+  <supports><control>pointing</control><control>keyboard</control><control>touch</control></supports>
+  <content_rating type="oars-1.1"/>
+  <releases><release version="0.3.0" date="2026-12-30"/></releases>
+</component>
