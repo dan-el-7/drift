@@ -486,6 +486,7 @@ impl Win {
     }
 
     fn connect(&self, events: async_channel::Receiver<String>) {
+        gio::NetworkMonitor::default(); // it has to ask around first: have the answer by the first transfer
         // someone may just have installed the Direct helper in a terminal
         self.core.send(json!({"c": "direct_check"}));
         let w = self.clone();
@@ -1418,7 +1419,7 @@ impl Win {
             let mut v = t.borrow_mut();
             if v.direct() {
                 let on = gio::NetworkMonitor::default().connectivity() == gio::NetworkConnectivity::Full;
-                v.online = Some(v.online.unwrap_or(true) && on);
+                v.saw_online(on);
             }
             // still on Bluetooth, and big enough to matter: say why, once
             if !v.warned_slow && v.size() >= 4_000_000 && v.medium == "bluetooth" {

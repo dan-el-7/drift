@@ -33,6 +33,8 @@ pub struct Transfer {
     pub setup_ms: u64,
     /// Measured while on a direct link (None = not measured).
     pub online: Option<bool>,
+    /// Seconds in a row without internet, on a direct link.
+    pub offline_for: u32,
     pub drift: bool,
     pub trusted: bool,
     pub text_kind: Option<String>,
@@ -185,6 +187,19 @@ pub fn time_left(s: Option<u32>) -> (String, &'static str) {
     }
 }
 
+impl Transfer {
+    /// Once a second on a direct link: is this PC online? One bad reading is no outage (the monitor starts out
+    /// saying "offline" in a Flatpak); three in a row are, and that stays said.
+    pub fn saw_online(&mut self, now: bool) {
+        self.offline_for = if now { 0 } else { self.offline_for + 1 };
+        if self.offline_for >= 3 {
+            self.online = Some(false);
+        } else if now {
+            self.online.get_or_insert(true);
+        }
+    }
+}
+
 /// Speed and seconds left, evened out so they can be read (the raw speed jumps several times a second).
 /// Time left stays unknown for the first seconds, and starts over when the link changes. Tick it twice a second.
 #[derive(Default, Clone)]
@@ -222,6 +237,21 @@ mod tests {
 
     fn file(name: &str, folder: Option<&str>) -> FileInfo {
         FileInfo { name: name.into(), size: 1, folder: folder.map(Into::into) }
+    }
+
+    #[test]
+    fn a_blip_is_not_offline() {
+        let mut t = Transfer::default();
+        t.saw_online(false); // the monitor's first word
+        assert_eq!(t.online, None);
+        t.saw_online(true);
+        t.saw_online(false);
+        t.saw_online(false);
+        t.saw_online(true);
+        assert_eq!(t.online, Some(true));
+        (0..3).for_each(|_| t.saw_online(false));
+        t.saw_online(true);
+        assert_eq!(t.online, Some(false), "it did go offline during this one");
     }
 
     #[test]

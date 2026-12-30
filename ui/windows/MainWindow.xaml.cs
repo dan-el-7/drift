@@ -45,6 +45,7 @@ public sealed partial class MainWindow : Window
         public int Texts;
         public long SetupMs;       // how long the fast link took to set up
         public bool? StayedOnline; // measured while on a direct/hosted link (null = not measured)
+        public int OfflineFor;     // seconds in a row without internet, on such a link
         public bool Drift, Trusted;  // the other side runs Drift / is a trusted Drift device
         public string? TextKind;   // url | text | address | phone
         public string? TextBody;   // what arrived
@@ -711,7 +712,8 @@ public sealed partial class MainWindow : Window
 
     private static bool IsDirect(string medium) => medium is "hotspot" or "direct" or "phone_hosted" or "dual";
 
-    /// Once a second while a transfer runs on a direct link: does the PC still have internet?
+    /// Once a second while a transfer runs on a direct link: does the PC still have internet? One bad reading
+    /// is no outage; three in a row are, and that stays said (the same rule as on Linux: transfer.rs, saw_online).
     private void SampleOnline()
     {
         var running = _transfers.Where(t => t.State == TState.Xfer && IsDirect(t.Medium)).ToList();
@@ -723,7 +725,12 @@ public sealed partial class MainWindow : Window
             online = p != null && p.GetNetworkConnectivityLevel() == Windows.Networking.Connectivity.NetworkConnectivityLevel.InternetAccess;
         }
         catch { return; }
-        foreach (var t in running) t.StayedOnline = (t.StayedOnline ?? true) && online;
+        foreach (var t in running)
+        {
+            t.OfflineFor = online ? 0 : t.OfflineFor + 1;
+            if (t.OfflineFor >= 3) t.StayedOnline = false;
+            else if (online) t.StayedOnline ??= true;
+        }
     }
 
     private Button Pill(string text, bool solid, Action onClick, bool inverted = false)
