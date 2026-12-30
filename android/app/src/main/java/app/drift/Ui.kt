@@ -203,6 +203,11 @@ private val dismissed = mutableStateListOf<Long>()
 private val hidden = mutableStateListOf<Long>()
 private val finished = setOf(TState.Done, TState.Failed, TState.Declined, TState.Cancelled)
 
+/** As if Hide was tapped on each: something new was shared to Drift, and that needs a device picked now. */
+internal fun hideRunning() {
+    hidden += Drift.transfers.filter { (it.state == TState.Waiting || it.state == TState.Xfer) && it.share !in hidden }.map { it.share }
+}
+
 private fun route(): Route {
     Drift.transfers.firstOrNull { it.state == TState.Request }?.let { return Route.Request(it) }
     Drift.transfers.firstOrNull { (it.state == TState.Waiting || it.state == TState.Xfer) && it.share !in hidden }?.let { return Route.Xfer(it) }

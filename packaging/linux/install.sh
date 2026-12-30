@@ -76,7 +76,7 @@ install_helper() {
     say "The Wi-Fi Direct helper is up to date"
     return
   fi
-  say "Installing the Wi-Fi Direct helper (asks for your password)"
+  say "Installing the Wi-Fi Direct helper (asks for your password). If a firewall hides phones, it lets in what Drift needs."
   if as_root sh "$TMP/drift-direct/setup.sh" install; then return; fi
   say "The helper wasn't installed. Drift works without it, over your Wi-Fi or Bluetooth."
 }

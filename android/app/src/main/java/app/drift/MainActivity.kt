@@ -52,6 +52,7 @@ class MainActivity : ComponentActivity() {
         }
         val text = if (uris.isEmpty()) i.getStringExtra(Intent.EXTRA_TEXT) else null
         if (uris.isEmpty() && text == null) return
+        hideRunning()
         Drift.outbox = Outbox(uris, text)
         Drift.scan(true)
     }

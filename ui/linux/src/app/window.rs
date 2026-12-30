@@ -79,6 +79,8 @@ pub struct Inner {
     dt: Cell<f64>,
     last: Cell<i64>,
     steady: Cell<f64>,
+    /// Seconds spent looking for devices without finding one.
+    looked: Cell<u32>,
     tick: Cell<f64>,
     flip: Cell<bool>,
     done_run: Cell<u32>,
@@ -221,6 +223,9 @@ const GEAR: &str = "M12.78,6.68 L14.54,6.88 L14.54,9.12 L12.78,9.32 L12.32,10.44
 
 pub const MODES: [(&str, &str, &str); 3] =
     [("direct", "Direct", "Device to device"), ("dual", "Dual", "Direct and Wi-Fi at once"), ("wifi", "Wi-Fi only", "Through your router")];
+
+/// Seconds of looking in vain before the firewall gets a mention.
+const HINT_AFTER: u32 = 12;
 
 /// Installs the helper (and Drift, if it isn't there): packaging/linux/install.sh.
 const GET_HELPER: &str = "curl -fsSL https://github.com/dan-el-7/drift/releases/latest/download/install.sh | sh";
@@ -430,6 +435,7 @@ impl Win {
             dt: Cell::new(0.0),
             last: Cell::new(0),
             steady: Cell::new(0.0),
+            looked: Cell::new(0),
             tick: Cell::new(0.0),
             flip: Cell::new(false),
             done_run: Cell::new(0),
@@ -1014,7 +1020,7 @@ impl Win {
                 if st.send_text.is_none() {
                     acts.push(("Add files", &[], act(|w| w.pick_files(true))));
                 }
-                (h, if st.nodes.is_empty() { "Looking for nearby devices…" } else { "Choose a device" }.into())
+                (h, if st.nodes.is_empty() { if self.looked.get() < HINT_AFTER { "Looking for nearby devices…" } else { "Nothing yet. This PC's firewall may hide phones" } } else { "Choose a device" }.into())
             }
             Route::Waiting => {
                 acts.push(("Hide", &[], act(|w| w.back())));
@@ -1370,6 +1376,11 @@ impl Win {
 
     /// Once a second: the visibility countdown, whether this PC stays online, and links that need a word.
     fn every_second(&self) {
+        let empty = self.route() == Route::Devices && self.st.borrow().nodes.is_empty();
+        self.looked.set(if empty { self.looked.get() + 1 } else { 0 });
+        if self.looked.get() == HINT_AFTER {
+            self.render_footer(false);
+        }
         let expired = {
             let mut st = self.st.borrow_mut();
             let counting = st.everyone && !st.settings.always_visible;
