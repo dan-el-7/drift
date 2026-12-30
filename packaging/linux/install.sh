@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs or updates Drift for Linux: https://github.com/dan-el-7/drift
 #
-#   curl -fsSL https://github.com/dan-el-7/drift/releases/latest/download/install.sh | sh
+#   curl -fsSL https://driftshare.pages.dev/install.sh | sh
 #   … | sh -s -- --no-direct     only the app, without the Wi-Fi Direct helper (no password needed)
 #   … | sh -s -- --uninstall     takes both out again; --purge removes settings and trusted devices too
 #
@@ -11,7 +11,7 @@ set -eu
 
 ID=io.github.dan_el_7.Drift
 REMOTE=drift
-FROM=${DRIFT_FROM:-https://github.com/dan-el-7/drift/releases/latest/download} # DRIFT_FROM: to test
+FROM=${DRIFT_FROM:-https://driftshare.pages.dev} # DRIFT_FROM: to test
 SETUP=/usr/local/libexec/drift-direct-setup
 
 say() { printf '%s\n' "$*"; }

@@ -53,6 +53,7 @@ pub struct Event {
     /// Which known problem a warning is about.
     pub code: Option<String>,
     pub state: Option<String>,
+    pub newest: u32,
     pub detail: Option<String>,
     pub drift: bool,
     pub trusted: bool,

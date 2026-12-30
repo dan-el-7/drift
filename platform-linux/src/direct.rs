@@ -15,11 +15,16 @@ const PATH: &str = "/io/github/dan_el_7/Drift/Direct";
 const INTERFACE: &str = "io.github.dan_el_7.Drift.Direct1";
 /// The oldest helper this Drift works with.
 const NEEDS: u32 = 1;
+/// The helper that came out with this Drift (`VERSION` in direct-helper/src/helper.rs). An older one that
+/// still works is flagged, not refused.
+pub const LATEST: u32 = 1;
 
 /// Can this PC join a phone's direct link?
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
     Ready,
+    /// Yes, but there's a newer helper.
+    Outdated,
     /// The helper isn't installed.
     Missing,
     /// It is, but too old for this Drift.
@@ -34,6 +39,7 @@ impl Status {
     pub fn name(self) -> &'static str {
         match self {
             Status::Ready => "ready",
+            Status::Outdated => "outdated",
             Status::Missing => "missing",
             Status::Old => "old",
             Status::Unsupported => "unsupported",
@@ -44,6 +50,7 @@ impl Status {
     fn from_check(version: u32, why: &str) -> Self {
         match why {
             _ if version < NEEDS => Status::Old,
+            "" if version < LATEST => Status::Outdated,
             "" => Status::Ready,
             "off" => Status::Off,
             _ => Status::Unsupported,
@@ -73,7 +80,7 @@ pub struct LinuxPlatform;
 
 impl drift_net::Platform for LinuxPlatform {
     fn can_join(&self) -> BoxFuture<'_, bool> {
-        Box::pin(async { status().await == Status::Ready })
+        Box::pin(async { matches!(status().await, Status::Ready | Status::Outdated) })
     }
 
     /// The link lasts as long as our bus connection (the guard): dropped, or Drift gone, and the helper leaves.
@@ -91,11 +98,13 @@ impl drift_net::Platform for LinuxPlatform {
 
 #[cfg(test)]
 mod tests {
-    use super::Status;
+    use super::{LATEST, NEEDS, Status};
 
     #[test]
     fn what_the_helper_says() {
-        assert_eq!(Status::from_check(1, ""), Status::Ready);
+        assert_eq!(Status::from_check(LATEST, ""), Status::Ready);
+        assert_eq!(Status::from_check(LATEST + 1, ""), Status::Ready, "a newer helper than this Drift knows");
+        const { assert!(NEEDS <= LATEST) };
         assert_eq!(Status::from_check(0, ""), Status::Old);
         assert_eq!(Status::from_check(1, "off"), Status::Off);
         assert_eq!(Status::from_check(9, "something new"), Status::Unsupported);

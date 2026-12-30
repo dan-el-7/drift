@@ -21,6 +21,8 @@ pub struct Settings {
     pub keep_running: bool,
     /// Start, in the background, when the user signs in.
     pub open_at_sign_in: bool,
+    /// The newest helper version the user was told about, so each one is mentioned once.
+    pub helper_told: u32,
     pub folder: PathBuf,
 }
 
@@ -36,6 +38,7 @@ impl Default for Settings {
             compress: true,
             keep_running: false,
             open_at_sign_in: false,
+            helper_told: 0,
             folder: glib::user_special_dir(glib::UserDirectory::Downloads).unwrap_or_else(|| glib::home_dir().join("Downloads")),
         }
     }

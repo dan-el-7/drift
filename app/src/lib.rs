@@ -142,10 +142,10 @@ pub fn set_platform(p: Option<Arc<dyn Platform>>) {
     *PLATFORM.write().unwrap() = p;
 }
 
-/// ready | missing | old | unsupported | off
+/// ready | outdated | missing | old | unsupported | off, and the newest helper's version.
 #[cfg(target_os = "linux")]
-pub async fn direct_status() -> &'static str {
-    drift_platform_linux::direct::status().await.name()
+pub async fn direct_status() -> (&'static str, u32) {
+    (drift_platform_linux::direct::status().await.name(), drift_platform_linux::direct::LATEST)
 }
 
 pub fn platform() -> Arc<dyn Platform> {

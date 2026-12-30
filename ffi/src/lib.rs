@@ -463,8 +463,8 @@ async fn run(mut cfg: drift_app::Config, mut cmds: mpsc::UnboundedReceiver<Cmd>,
                 {
                     let sh = sh.clone();
                     tokio::spawn(async move {
-                        let s = drift_app::direct_status().await;
-                        sh.emit.send(json!({ "t": "direct", "state": s }));
+                        let (state, newest) = drift_app::direct_status().await;
+                        sh.emit.send(json!({ "t": "direct", "state": state, "newest": newest }));
                     });
                 }
             }

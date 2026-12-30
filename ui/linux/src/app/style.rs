@@ -146,8 +146,6 @@ button.toggle.on > box { background: $bg; transform: translateX(14px); }
 .card button.mode { min-height: 52px; padding: 0 14px 0 38px; border-radius: 13px; }
 .card .sub { font-size: 11.5px; color: $g1; }
 .card button.mode:disabled { opacity: 0.4; }
-.card .why { padding: 0 14px 14px 38px; }
-.card .command { color: $fg; padding: 8px 10px; border-radius: 8px; border: 1px solid $g2; }
 .card .line { background: $g2; min-height: 1px; }
 .card .zip { min-height: 52px; padding: 0 14px 0 38px; }
 
@@ -168,6 +166,7 @@ button.toggle.on > box { background: $bg; transform: translateX(14px); }
 .sheet scrollbar trough, .sheet scrollbar range { all: unset; }
 .sheet scrollbar slider { all: unset; min-width: 2px; min-height: 40px; margin: 4px 3px; border-radius: 2px; background: $g1; }
 .sheet undershoot, .sheet overshoot { background: none; box-shadow: none; }
+.sheet undershoot.bottom { background-image: linear-gradient(to top, $bg, alpha($bg, 0) 28px); }
 
 window.over .mark, window.over .crumb, window.over .headline, window.over button.back { color: $bg; }
 window.over .meta, window.over .subline, window.over button.winglyph { color: $g2; }

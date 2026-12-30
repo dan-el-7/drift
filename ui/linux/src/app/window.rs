@@ -228,7 +228,7 @@ pub const MODES: [(&str, &str, &str); 3] =
 const HINT_AFTER: u32 = 12;
 
 /// Installs the helper (and Drift, if it isn't there): packaging/linux/install.sh.
-const GET_HELPER: &str = "curl -fsSL https://github.com/dan-el-7/drift/releases/latest/download/install.sh | sh";
+const GET_HELPER: &str = "curl -fsSL https://driftshare.pages.dev/install.sh | sh";
 
 const SLOW_LINK: &str = "Slow link:";
 
@@ -309,7 +309,7 @@ impl Win {
         body.set_margin_top(4);
         body.set_margin_bottom(8);
         let sheet = gtk::ScrolledWindow::builder()
-            .child(&body).hscrollbar_policy(gtk::PolicyType::Never).margin_top(48).margin_bottom(44).visible(false).css_classes(["sheet"]).build();
+            .child(&body).hscrollbar_policy(gtk::PolicyType::Never).margin_top(48).margin_bottom(36).visible(false).css_classes(["sheet"]).build();
 
         // the problem card
         let notice_title = wrapped("", &["title"]);
@@ -684,6 +684,12 @@ impl Win {
                 if changed && route == Route::Settings {
                     self.render_sheet();
                 }
+                if matches!(state.as_str(), "outdated" | "old") && self.st.borrow().settings.helper_told < e.newest {
+                    self.st.borrow_mut().settings.helper_told = e.newest;
+                    self.save();
+                    let detail = if state == "old" { "Direct is off until then. Run one command in a terminal." } else { "Direct still works. One command in a terminal updates it." };
+                    self.show_notice("Update the Direct helper", Some(detail), 0, Some(("Copy command", Rc::new(|w: &Win| w.copy_helper_command()))));
+                }
             }
             ("device_found", _) if route == Route::Devices => {
                 if let Some(id) = e.id {
@@ -945,6 +951,9 @@ impl Win {
         self.show_sheet(sheet);
         self.headline.set_visible(!sheet);
         self.actions.set_visible(!sheet);
+        if let Some(footer) = self.actions.parent() {
+            footer.set_margin_bottom(if sheet { 11 } else { 24 }); // just the version line there: down to the edge
+        }
         if sheet {
             self.st.borrow_mut().sheet_sig.clear();
             self.render_sheet();
@@ -1699,7 +1708,6 @@ impl Win {
         self.setting("Visibility", &vis, note);
         let picker = self.mode_picker(&s);
         let note = match self.st.borrow().direct.as_str() {
-            "missing" | "old" => "Direct needs a small helper on this PC. Open the list to get it.",
             "unsupported" => "This PC's Wi-Fi can't do direct links.",
             _ => "If the other device is set differently, the safer one is used.",
         };
@@ -1785,6 +1793,11 @@ impl Win {
             let words = column(2);
             words.set_valign(gtk::Align::Center);
             words.append(&label(name, &["med"]));
+            let note = match direct.as_str() {
+                "missing" if *id == "direct" => "Needs a small helper",
+                "old" if *id == "direct" => "Its helper is too old",
+                _ => note,
+            };
             words.append(&label(note, &["sub"]));
             let b = button(&["bare", "mode"], &words, &format!("{name}. {note}"));
             b.set_sensitive(!blocked || *id == "wifi");
@@ -1805,6 +1818,17 @@ impl Win {
         }
         let modes = gtk::Overlay::builder().child(&rows).build();
         modes.add_overlay(&drop);
+        // the helper is got or updated from the Direct line itself
+        if let Some(text) = match direct.as_str() { "missing" => Some("Get it"), "old" | "outdated" => Some("Update"), _ => None } {
+            let get = button(&["bare", "link"], &label(text, &[]), &format!("{text}: copies the command that installs Direct's helper"));
+            get.set_halign(gtk::Align::End);
+            get.set_valign(gtk::Align::Start);
+            get.set_margin_top(15);
+            get.set_margin_end(14);
+            let w = self.clone();
+            get.connect_clicked(move |_| w.copy_helper_command());
+            modes.add_overlay(&get);
+        }
         let about = column(2);
         about.set_hexpand(true);
         about.set_valign(gtk::Align::Center);
@@ -1821,21 +1845,6 @@ impl Win {
         let card = column(0);
         card.add_css_class("card");
         card.append(&modes);
-        if blocked && direct != "unsupported" {
-            let why = if direct == "old" { "The Direct helper is too old for this Drift. Run this in a terminal:" } else { "Direct needs a small helper on this PC. Run this in a terminal:" };
-            let note = column(8);
-            note.add_css_class("why");
-            note.append(&wrapped(why, &["sub"]));
-            let command = wrapped(GET_HELPER, &["mono", "command"]);
-            command.set_wrap_mode(pango::WrapMode::WordChar);
-            command.set_selectable(true);
-            note.append(&command);
-            note.append(&self.pill("Copy command", &[], |w| {
-                w.win.clipboard().set_text(GET_HELPER);
-                w.show_notice("Copied", Some("Paste it in a terminal. Direct turns on by itself afterwards."), 5000, None);
-            }));
-            card.append(&note);
-        }
         card.append(&gtk::Box::builder().css_classes(["line"]).build());
         card.append(&zip);
         card.set_margin_top(8);
@@ -1857,6 +1866,11 @@ impl Win {
         all.append(&head);
         all.append(&fold);
         all
+    }
+
+    fn copy_helper_command(&self) {
+        self.win.clipboard().set_text(GET_HELPER);
+        self.show_notice("Command copied", Some("Paste it in a terminal. Direct is ready when it's done."), 7000, None);
     }
 
     /// Scroll along while something unfolds, until its end shows.
@@ -2280,7 +2294,7 @@ impl Win {
             (("drift", _), Some(m)) => m.incoming_drift(),
             (("notice", _), _) => self.toast(Some("The link stopped. Try again: Drift will use another one"), Some(("Try again", Rc::new(|_: &Win| {})))),
             (("scroll", y), _) => self.sheet.vadjustment().set_value(y.parse().unwrap_or(0.0)),
-            (("direct", s), _) => self.on_core(serde_json::from_value(json!({"t": "direct", "state": s})).unwrap()),
+            (("direct", s), _) => self.on_core(serde_json::from_value(json!({"t": "direct", "state": s, "newest": 9})).unwrap()),
             (("split", on), _) => self.send.go(on != "0"),
             _ => match find(self.win.upcast_ref(), what) {
                 Some(b) => b.emit_clicked(),
