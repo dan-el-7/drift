@@ -74,6 +74,11 @@ install_helper() {
   tar -xzf "$TMP/$F" -C "$TMP"
   if cmp -s "$TMP/drift-direct/drift-direct" /usr/local/libexec/drift-direct && cmp -s "$TMP/drift-direct/setup.sh" $SETUP; then
     say "The Wi-Fi Direct helper is up to date"
+    D=$ID.Direct
+    if have busctl && busctl --system call $D /io/github/dan_el_7/Drift/Direct "${D}1" Firewall 2>/dev/null | grep -q blocked; then
+      say "Your firewall hides phones: letting in what Drift needs (asks for your password)"
+      as_root sh $SETUP open
+    fi
     return
   fi
   say "Installing the Wi-Fi Direct helper (asks for your password). If a firewall hides phones, it lets in what Drift needs."

@@ -142,6 +142,23 @@ pub fn set_platform(p: Option<Arc<dyn Platform>>) {
     *PLATFORM.write().unwrap() = p;
 }
 
+/// Seconds until we announce ourselves on the network again. A phone's Wi-Fi dozes while nothing moves, and
+/// questions to it get lost (30 Dec 2026, realme: 4 of 10 answered, 10 of 10 while a link kept it awake), but
+/// what it says itself gets through. So a phone speaks up often; PCs are awake to answer.
+fn announce_every(phone: bool, visible_for: u64) -> u64 {
+    match (phone, visible_for) {
+        (true, ..600) => 3,
+        (false, ..120) => 10,
+        (true, _) => 10,
+        (false, _) => 20,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub async fn firewall_hides_phones() -> bool {
+    drift_platform_linux::direct::firewall_hides_phones().await
+}
+
 /// ready | outdated | missing | old | unsupported | off, and the newest helper's version.
 #[cfg(target_os = "linux")]
 pub async fn direct_status() -> (&'static str, u32) {
@@ -355,7 +372,7 @@ impl Service {
             tokio::spawn(async move {
                 let start = tokio::time::Instant::now();
                 loop {
-                    let every = if start.elapsed() < std::time::Duration::from_secs(120) { 10 } else { 20 };
+                    let every = announce_every(cfg!(target_os = "android"), start.elapsed().as_secs());
                     tokio::time::sleep(std::time::Duration::from_secs(every)).await;
                     if d2.register(svc.clone()).is_err() {
                         break; // the daemon was shut down (hidden)

@@ -17,7 +17,7 @@ const INTERFACE: &str = "io.github.dan_el_7.Drift.Direct1";
 const NEEDS: u32 = 1;
 /// The helper that came out with this Drift (`VERSION` in direct-helper/src/helper.rs). An older one that
 /// still works is flagged, not refused.
-pub const LATEST: u32 = 1;
+pub const LATEST: u32 = 2;
 
 /// Can this PC join a phone's direct link?
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,6 +76,16 @@ pub async fn status() -> Status {
     }
 }
 
+/// Does this PC's firewall hide phones? Only known with the helper (from version 2 on).
+pub async fn firewall_hides_phones() -> bool {
+    let ask = async {
+        let bus = Connection::system().await?;
+        let r = bus.call_method(Some(NAME), PATH, Some(INTERFACE), "Firewall", &()).await?;
+        zbus::Result::Ok(r.body().deserialize::<String>()? == "blocked")
+    };
+    matches!(tokio::time::timeout(Duration::from_secs(3), ask).await, Ok(Ok(true)))
+}
+
 pub struct LinuxPlatform;
 
 impl drift_net::Platform for LinuxPlatform {
@@ -104,9 +114,10 @@ mod tests {
     fn what_the_helper_says() {
         assert_eq!(Status::from_check(LATEST, ""), Status::Ready);
         assert_eq!(Status::from_check(LATEST + 1, ""), Status::Ready, "a newer helper than this Drift knows");
+        assert_eq!(Status::from_check(1, ""), Status::Outdated, "still joins, but is flagged");
         const { assert!(NEEDS <= LATEST) };
         assert_eq!(Status::from_check(0, ""), Status::Old);
-        assert_eq!(Status::from_check(1, "off"), Status::Off);
+        assert_eq!(Status::from_check(LATEST, "off"), Status::Off);
         assert_eq!(Status::from_check(9, "something new"), Status::Unsupported);
     }
 }

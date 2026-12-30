@@ -54,6 +54,7 @@ pub struct Event {
     pub code: Option<String>,
     pub state: Option<String>,
     pub newest: u32,
+    pub blocked: bool,
     pub detail: Option<String>,
     pub drift: bool,
     pub trusted: bool,

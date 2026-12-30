@@ -97,6 +97,8 @@ enum Cmd {
     Trust { share: u64 },
     /// Can this PC join direct links? Answered with a `direct` event (Linux: it takes a helper).
     DirectCheck,
+    /// Does this PC's firewall hide phones? Answered with a `firewall` event (Linux).
+    FirewallCheck,
     /// Forget a trusted device (by key id).
     Untrust { id: String },
     /// BLE 0xFEF3 service data (hex) heard by the platform's scanner (Android).
@@ -456,6 +458,16 @@ async fn run(mut cfg: drift_app::Config, mut cmds: mpsc::UnboundedReceiver<Cmd>,
                         tracing::error!("discovery failed: {e:#}");
                         sh.emit.send(json!({ "t": "warning", "text": "Can't look for devices", "detail": "Check your network connection." }));
                     }
+                }
+            }
+            Cmd::FirewallCheck => {
+                #[cfg(target_os = "linux")]
+                {
+                    let sh = sh.clone();
+                    tokio::spawn(async move {
+                        let blocked = drift_app::firewall_hides_phones().await;
+                        sh.emit.send(json!({ "t": "firewall", "blocked": blocked }));
+                    });
                 }
             }
             Cmd::DirectCheck => {

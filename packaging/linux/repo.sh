@@ -16,7 +16,7 @@ FPR=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
 SIGN=(--gpg-sign="$FPR" --gpg-homedir="$GNUPGHOME")
 mkdir -p "$REPO" "$OUT"
 flatpak build-export "${SIGN[@]}" "$REPO" "$APP" stable
-flatpak build-update-repo "${SIGN[@]}" --title=Drift --default-branch=stable --generate-static-deltas --prune --prune-depth=3 "$REPO"
+flatpak build-update-repo "${SIGN[@]}" --title=Drift --default-branch=stable --generate-static-deltas --prune --prune-depth=1 "$REPO"
 # Without a 404 page, Pages answers a missing file with the home page, and Flatpak would take that for data.
 cat > "$SITE/404.html" <<F
 <!doctype html><meta charset="utf-8"><title>Not here</title><p>Not here. Drift is at <a href="https://github.com/dan-el-7/drift">github.com/dan-el-7/drift</a>.

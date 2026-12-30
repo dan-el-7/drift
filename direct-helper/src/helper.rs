@@ -1,5 +1,6 @@
 //! The part of Wi-Fi Direct that needs root, as a system bus service:
 //! `Join(ssid, passphrase, MHz) -> (our address, the phone's)`, and `Check`, which says if it could.
+//! `Firewall` says whether this PC's firewall hides phones: only root may look.
 //!
 //! What keeps it small and safe: only names a phone gives its groups (`DIRECT-xx…`), only for whoever
 //! sits at the PC (polkit), nothing is saved, and the group lasts no longer than the caller's bus
@@ -26,7 +27,8 @@ use zbus::{Connection, MatchRule, MessageStream, fdo, interface};
 const NAME: &str = "io.github.dan_el_7.Drift.Direct";
 const PATH: &str = "/io/github/dan_el_7/Drift/Direct";
 /// Raised when Drift needs a newer helper than before (platform-linux/src/direct.rs says which).
-const VERSION: u32 = 1;
+/// 2: `Firewall`.
+const VERSION: u32 = 2;
 
 const WPA: &str = "fi.w1.wpa_supplicant1";
 const WPA_PATH: &str = "/fi/w1/wpa_supplicant1";
@@ -96,6 +98,23 @@ impl Direct {
         (VERSION, why)
     }
 
+    /// "blocked" if firewalld drops phones' answers to a search (mDNS) on every network we're on, else "".
+    /// (ufw lets mDNS in by itself.)
+    async fn firewall(&self, #[zbus(connection)] bus: &Connection) -> &'static str {
+        let mut st = self.state.lock().await;
+        if st.group.is_none() {
+            st.idle_since = Some(Instant::now());
+        }
+        match hides_phones(bus).await {
+            Ok(true) => "blocked",
+            Ok(false) => "",
+            Err(e) => {
+                eprintln!("couldn't look at the firewall: {e:#}");
+                ""
+            }
+        }
+    }
+
     async fn join(&self, #[zbus(header)] h: Header<'_>, #[zbus(connection)] bus: &Connection, ssid: String, passphrase: String, frequency: u32) -> fdo::Result<(String, String)> {
         let user = h.sender().ok_or_else(|| fdo::Error::AccessDenied("who's asking?".into()))?.to_string();
         if !allowed(bus, &user).await.unwrap_or(false) {
@@ -120,6 +139,36 @@ impl Direct {
             fdo::Error::Failed(format!("{e:#}"))
         })
     }
+}
+
+async fn hides_phones(bus: &Connection) -> Result<bool> {
+    const FW: &str = "org.fedoraproject.FirewallD1";
+    const FW_PATH: &str = "/org/fedoraproject/FirewallD1";
+    const FW_ZONE: &str = "org.fedoraproject.FirewallD1.zone";
+    // asking must not start a firewall that's off
+    if !fdo::DBusProxy::new(bus).await?.name_has_owner(FW.try_into()?).await? {
+        return Ok(false);
+    }
+    let default: String = bus.call_method(Some(FW), FW_PATH, Some(FW), "getDefaultZone", &()).await?.body().deserialize()?;
+    let mut hidden = false;
+    for d in get::<Vec<OwnedObjectPath>>(bus, NM, NM_PATH, NM, "AllDevices").await? {
+        let kind = get::<u32>(bus, NM, d.as_str(), NM_DEVICE, "DeviceType").await.unwrap_or(0);
+        if !matches!(kind, 1 | 2) || get::<u32>(bus, NM, d.as_str(), NM_DEVICE, "State").await.ok() != Some(NM_ACTIVATED) {
+            continue; // only cable and Wi-Fi in use
+        }
+        let name: String = get(bus, NM, d.as_str(), NM_DEVICE, "Interface").await?;
+        let zone: String = bus.call_method(Some(FW), FW_PATH, Some(FW_ZONE), "getZoneOfInterface", &(name,)).await?.body().deserialize()?;
+        let zone = if zone.is_empty() { &default } else { &zone };
+        let all: HashMap<String, OwnedValue> = bus.call_method(Some(FW), FW_PATH, Some(FW_ZONE), "getZoneSettings2", &(zone,)).await?.body().deserialize()?;
+        let trusted = all.get("target").and_then(|t| <&str>::try_from(t).ok()) == Some("ACCEPT");
+        let service: bool = bus.call_method(Some(FW), FW_PATH, Some(FW_ZONE), "queryService", &(zone, "mdns")).await?.body().deserialize()?;
+        let port: bool = bus.call_method(Some(FW), FW_PATH, Some(FW_ZONE), "queryPort", &(zone, "5353", "udp")).await?.body().deserialize()?;
+        if trusted || service || port {
+            return Ok(false); // phones can answer there
+        }
+        hidden = true;
+    }
+    Ok(hidden)
 }
 
 /// A phone's group, and nothing that could mean something else to anyone.
