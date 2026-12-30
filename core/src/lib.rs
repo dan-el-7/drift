@@ -7,10 +7,12 @@ pub mod framing;
 pub mod payload;
 pub mod proto;
 pub mod sharing;
+pub mod resume;
 pub mod secure;
 pub mod send;
 pub mod trust;
 pub mod ukey2;
+pub mod zip;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

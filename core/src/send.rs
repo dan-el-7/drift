@@ -99,6 +99,7 @@ pub struct SendSession {
     texts: Vec<OutgoingText>,
     bytes: BytesAssembler,
     sent_pke: bool,
+    have: Option<sh::HaveFrame>,
 }
 
 fn sharing(v: sh::V1Frame) -> Vec<Action> {
@@ -111,7 +112,7 @@ impl SendSession {
     }
 
     pub fn with_texts(files: Vec<OutgoingFile>, texts: Vec<OutgoingText>) -> Self {
-        Self { drift: Default::default(), trust: None, peer_key: None, state: State::Handshaking, files, texts, bytes: BytesAssembler::default(), sent_pke: false }
+        Self { drift: Default::default(), trust: None, peer_key: None, state: State::Handshaking, files, texts, bytes: BytesAssembler::default(), sent_pke: false, have: None }
     }
 
     /// Drift trust for this connection: our key, the auth string, whether the receiver is Drift.
@@ -120,8 +121,19 @@ impl SendSession {
     }
 
     /// The receiver is Drift: say hello, with the connection mode picked here.
-    pub fn set_drift(&mut self, mode: crate::drift::Mode) {
-        self.drift = crate::drift::Peer::new(mode);
+    pub fn set_drift(&mut self, mode: crate::drift::Mode, zip: bool) {
+        self.drift = crate::drift::Peer::new(mode, zip);
+    }
+
+    /// This share's id, and the proof if it's coming back after its link died. After `set_drift`.
+    pub fn set_share(&mut self, id: crate::resume::ShareId, proof: Vec<u8>) {
+        self.drift.set_share(id, proof);
+    }
+
+    /// The receiver continues a share it had begun: what it has of each file, and its proof.
+    pub fn have(&self) -> Option<(Vec<crate::resume::Have>, &[u8])> {
+        let h = self.have.as_ref().filter(|h| h.bytes.len() == self.files.len())?;
+        Some((h.bytes.iter().map(|b| crate::resume::Have::from_wire(*b)).collect(), h.proof.as_deref().unwrap_or_default()))
     }
 
     pub fn drift(&self) -> &crate::drift::Peer {
@@ -211,6 +223,9 @@ impl SendSession {
         let v = frame.v1.unwrap_or_default();
         if let Some(d) = &v.drift {
             self.drift.on_frame(d);
+            if d.have.is_some() && self.state == State::AwaitingResponse {
+                self.have = d.have.clone();
+            }
             let saved = d.saved_payload_id.map(|payload_id| Action::Saved { payload_id });
             return saved.into_iter().chain(d.dual.clone().map(Action::Dual)).collect();
         }

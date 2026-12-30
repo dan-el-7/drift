@@ -75,9 +75,11 @@ public interface ICore : IDisposable
     /// Raised on a background thread; marshal to the UI thread.
     event Action<CoreEvent>? Event;
     /// mode: direct | dual | wifi (Settings > Connection)
-    void Start(string deviceName, string downloadDir, string mode = "direct");
+    void Start(string deviceName, string downloadDir, string mode = "direct", bool compress = true);
     /// How transfers travel, from the next one on.
     void SetMode(string mode);
+    /// Compress what shrinks, from the next transfer on.
+    void SetCompress(bool on);
     void Respond(ulong share, bool accept);
     void Scan(bool on);
     /// Files and/or texts (kind: url | text | address | phone).

@@ -30,6 +30,8 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 /// `void callback(const uint8_t* json, size_t len, intptr_t user)`
+#[cfg_attr(not(windows), allow(dead_code))]
+mod ears;
 #[cfg(target_os = "android")]
 mod android;
 
@@ -52,6 +54,9 @@ struct StartConfig {
     /// Connection mode (Settings): direct (default) | dual | wifi.
     #[serde(default)]
     mode: Option<String>,
+    /// Compress what shrinks, between Drift devices (Settings; default on).
+    #[serde(default)]
+    compress: Option<bool>,
 }
 
 /// A link or some text to send: kind is url | text | address | phone.
@@ -85,6 +90,8 @@ enum Cmd {
         download_dir: Option<String>,
         #[serde(default)]
         mode: Option<String>,
+        #[serde(default)]
+        compress: Option<bool>,
     },
     /// Trust the device on the other side of this share (it proved its Drift key in the session).
     Trust { share: u64 },
@@ -261,6 +268,7 @@ fn start(raw: &str, cb: Callback, user: isize) -> Option<Box<Core>> {
     emit.send(json!({ "t": "ready", "name": cfg.device_name }));
     tracing::info!(version = cfg.version.as_deref().unwrap_or("?"), mode = cfg.mode.as_deref().unwrap_or("direct"), name = %cfg.device_name, dir = %cfg.download_dir, "core started");
     drift_net::mode::set(cfg.mode.as_deref().and_then(drift_net::mode::Mode::from_name).unwrap_or_default());
+    drift_net::compress::set(cfg.compress.unwrap_or(true));
     let device_key = match &cfg.device_secret {
         Some(h) => trust::unhex(h).and_then(|s| drift_core::trust::DeviceKey::from_secret(&s)),
         None => trust::device_key(&dir),
@@ -309,9 +317,30 @@ struct Shared {
     /// Trusted Drift devices, and the device key each share's peer proved (for "Always accept").
     trust: Arc<Mutex<trust::Store>>,
     peer_keys: Arc<Mutex<HashMap<u64, (String, drift_core::trust::PeerKey, Option<[u8; 6]>)>>>,
+    /// Received shares whose link died, waiting for their sender to come back (and since when).
+    lost: Arc<Mutex<HashMap<u64, Instant>>>,
+    /// A share that came back runs on a new connection: which one (what the UI cancels is the share).
+    runs_on: Arc<Mutex<HashMap<u64, u64>>>,
 }
 
 impl Shared {
+    fn new(emit: Emit, store: trust::Store) -> Self {
+        Shared {
+            emit,
+            decisions: Arc::default(),
+            sends: Arc::default(),
+            done: Arc::default(),
+            devices: Arc::default(),
+            health: Arc::new(drift_net::Health::default()),
+            own_id: Arc::default(),
+            trusted_only: Arc::default(),
+            trust: Arc::new(Mutex::new(store)),
+            peer_keys: Arc::default(),
+            lost: Arc::default(),
+            runs_on: Arc::default(),
+        }
+    }
+
     fn finish(&self, share: u64, outcome: &str, error: Option<String>) {
         if !self.done.lock().unwrap().insert(share) {
             return;
@@ -326,30 +355,42 @@ impl Shared {
 }
 
 async fn run(mut cfg: drift_app::Config, mut cmds: mpsc::UnboundedReceiver<Cmd>, emit: Emit, store: trust::Store) {
-    let sh = Shared {
-        emit,
-        decisions: Arc::default(),
-        sends: Arc::default(),
-        done: Arc::default(),
-        devices: Arc::default(),
-        health: Arc::new(drift_net::Health::default()),
-        own_id: Arc::default(),
-        trusted_only: Arc::default(),
-        trust: Arc::new(Mutex::new(store)),
-        peer_keys: Arc::default(),
-    };
+    let sh = Shared::new(emit, store);
     sh.emit.send(sh.trust.lock().unwrap().event()); // the UI's Trusted devices list
     let mut service: Option<drift_app::Service> = None;
     let mut _discovery: Option<nearby::Discovery> = None; // held: dropping it stops the beacon and scanners
 
     // Watchdog: while visible, bring back what the OS stopped under us (a Bluetooth radio restart
     // kills Windows' advertisement for good; until now only hiding and showing again fixed it).
+    #[cfg(windows)]
+    let (ears, mut when, mut looking) = (Arc::new(tokio::sync::Mutex::new(ears::Ears::default())), ears::When::new(Instant::now(), std::time::SystemTime::now()), false);
     let mut watchdog = tokio::time::interval(Duration::from_secs(5));
     watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let c = tokio::select! {
             c = cmds.recv() => match c { Some(c) => c, None => break },
             _ = watchdog.tick() => {
+                // is Bluetooth still alive? Not during a share: listening costs radio time
+                #[cfg(windows)]
+                {
+                    let busy = service.as_ref().is_some_and(|s| s.busy()) || !sh.sends.lock().unwrap().is_empty();
+                    let quiet = ears.try_lock().is_ok_and(|e| e.quiet());
+                    if when.due(Instant::now(), std::time::SystemTime::now(), quiet) && !busy && (looking || service.is_some()) {
+                        let (ears, sh, looking) = (ears.clone(), sh.clone(), looking);
+                        tokio::spawn(async move {
+                            let Ok(mut e) = ears.try_lock() else { return }; // still listening
+                            for _ in 0..2 {
+                                let Some(heard) = ears::listen().await else { return };
+                                if e.listened(heard, looking) {
+                                    tracing::warn!("no Bluetooth device heard at all: the adapter has probably stopped responding");
+                                    sh.emit.send(json!({ "t": "warning", "code": "bluetooth_silent", "text": "Bluetooth stopped responding",
+                                        "detail": "Phones can't find this PC until it restarts. Your other Bluetooth devices will reconnect." }));
+                                }
+                                if heard { return }
+                            }
+                        });
+                    }
+                }
                 if service.as_ref().is_some_and(|s| s.needs_restart() && !s.busy()) {
                     tracing::warn!("Bluetooth advertising stopped under us (radio restarted?); restarting the receiver");
                     service = None;
@@ -389,6 +430,11 @@ async fn run(mut cfg: drift_app::Config, mut cmds: mpsc::UnboundedReceiver<Cmd>,
                 }
             }
             Cmd::Scan { on: true } => {
+                #[cfg(windows)]
+                {
+                    looking = true;
+                    when.soon(Instant::now(), Duration::from_secs(1));
+                }
                 _discovery = None;
                 sh.devices.lock().unwrap().clear();
                 // trusted Drift phones advertise no name or address, just a hint only we recognise
@@ -405,9 +451,19 @@ async fn run(mut cfg: drift_app::Config, mut cmds: mpsc::UnboundedReceiver<Cmd>,
                     }
                 }
             }
-            Cmd::Scan { on: false } => _discovery = None,
+            Cmd::Scan { on: false } => {
+                #[cfg(windows)]
+                {
+                    looking = false;
+                }
+                _discovery = None;
+            }
             Cmd::Send { device, paths, texts } => {
                 _discovery = None; // the beacon and scanners must be off before connecting
+                #[cfg(windows)]
+                {
+                    looking = false;
+                }
                 send(&sh, &cfg.device_name, cfg.device_key.clone(), device, paths, texts);
             }
             Cmd::Respond { share, accept } => {
@@ -418,7 +474,11 @@ async fn run(mut cfg: drift_app::Config, mut cmds: mpsc::UnboundedReceiver<Cmd>,
                     }
                 }
             }
-            Cmd::Settings { device_name, download_dir, mode } => {
+            Cmd::Settings { device_name, download_dir, mode, compress } => {
+                if let Some(on) = compress {
+                    tracing::info!(on, "compression set");
+                    drift_net::compress::set(on);
+                }
                 if let Some(m) = mode.as_deref().and_then(drift_net::mode::Mode::from_name) {
                     tracing::info!(mode = m.name(), "connection mode picked");
                     drift_net::mode::set(m); // from the next share on
@@ -494,8 +554,10 @@ async fn run(mut cfg: drift_app::Config, mut cmds: mpsc::UnboundedReceiver<Cmd>,
                 } else if let Some(d) = sh.decisions.lock().unwrap().remove(&share) {
                     let _ = d.send(false);
                 } else if let Some(s) = &service {
-                    s.cancel(share);
+                    s.cancel(sh.runs_on.lock().unwrap().get(&share).copied().unwrap_or(share));
                 }
+                sh.lost.lock().unwrap().remove(&share);
+                drift_net::resume::forget(share);
                 sh.finish(share, "cancelled", None);
             }
         }
@@ -584,12 +646,22 @@ impl Throttle {
     }
 }
 
+/// The "link" of a share whose link died, while it waits for a new one.
+const RECONNECTING: &str = "reconnecting";
+
+/// The link a share came in on.
+fn boot_name(b: Option<&Bootstrap>) -> &'static str {
+    if matches!(b, Some(Bootstrap::Lan)) { "lan" } else { "bluetooth" }
+}
+
 async fn forward_service(mut rx: mpsc::UnboundedReceiver<ServiceEvent>, sh: Shared) {
     let mut boot: HashMap<u64, Bootstrap> = HashMap::new();
     // each share's current link (name, setup ms), to repeat once the UI knows the share
     let mut links: HashMap<u64, (&'static str, u64)> = HashMap::new();
     let mut bt_addrs: HashMap<u64, Option<[u8; 6]>> = HashMap::new();
     let mut throttle = Throttle::default();
+    // connection -> the share the UI knows, for one that came back
+    let mut shown: HashMap<u64, u64> = HashMap::new();
     while let Some(ev) = rx.recv().await {
         match ev {
             ServiceEvent::Started { endpoint_id, mdns, ble, bluetooth } => {
@@ -610,9 +682,36 @@ async fn forward_service(mut rx: mpsc::UnboundedReceiver<ServiceEvent>, sh: Shar
                 if matches!(bootstrap, Bootstrap::Bluetooth) {
                     bt_addrs.insert(id, trust::parse_mac(&peer_addr));
                 }
+                // the UI hears this with "incoming": a share can finish without ever changing links
+                links.insert(id, (boot_name(Some(&bootstrap)), 0));
                 boot.insert(id, bootstrap);
             }
-            ServiceEvent::Share { id, event } => match event {
+            ServiceEvent::Share { id, event: ReceiveEvent::Resumed { share, received, total } } => {
+                shown.insert(id, share);
+                sh.lost.lock().unwrap().remove(&share);
+                sh.runs_on.lock().unwrap().insert(share, id);
+                let (name, ms) = links.get(&id).copied().unwrap_or(("lan", 0));
+                sh.emit.send(json!({ "t": "medium", "share": share, "medium": name, "setup_ms": ms }));
+                sh.emit.send(json!({ "t": "progress", "share": share, "done": received, "total": total, "bps": 0.0 }));
+            }
+            ServiceEvent::Share { id, event: ReceiveEvent::Interrupted { share } } => {
+                if sh.runs_on.lock().unwrap().get(&share).copied().unwrap_or(share) != id {
+                    continue; // it's back on another connection already
+                }
+                let at = Instant::now();
+                sh.lost.lock().unwrap().insert(share, at);
+                sh.emit.send(json!({ "t": "medium", "share": share, "medium": RECONNECTING }));
+                let sh = sh.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(drift_net::resume::KEEP).await;
+                    let gone = { let mut l = sh.lost.lock().unwrap(); l.get(&share) == Some(&at) && l.remove(&share).is_some() };
+                    if gone {
+                        sh.finish(share, "failed", Some("The link was lost".into()));
+                    }
+                });
+            }
+            ServiceEvent::Share { id: conn, event } => { let id = shown.get(&conn).copied().unwrap_or(conn); match event {
+                ReceiveEvent::Resumed { .. } | ReceiveEvent::Interrupted { .. } => {} // above
                 ReceiveEvent::Request { peer, pin, files, texts, decision, drift, peer_key } => {
                     // A trusted Drift device (its key verified in this session) skips the prompt.
                     let auto = peer_key.as_ref().map(|k| sh.trust.lock().unwrap().auto_accepts(k)).unwrap_or(false);
@@ -652,17 +751,14 @@ async fn forward_service(mut rx: mpsc::UnboundedReceiver<ServiceEvent>, sh: Shar
                 }
                 ReceiveEvent::MediumChanged { medium, setup } => {
                     let name = match medium {
-                        Medium::Bootstrap => match boot.get(&id) {
-                            Some(Bootstrap::Lan) => "lan",
-                            _ => "bluetooth",
-                        },
+                        Medium::Bootstrap => boot_name(boot.get(&conn)),
                         Medium::Upgraded(r) => rung_name(r),
                         Medium::SameHotspot => "same_hotspot",
                     };
                     let ms = setup.map(|d| d.as_millis() as u64).unwrap_or(0);
                     // the link can be up before the share is (12 ms over a hotspot): the UI may not know
                     // the share yet, so it's repeated right after "incoming" too
-                    links.insert(id, (name, ms));
+                    links.insert(conn, (name, ms));
                     sh.emit.send(json!({ "t": "medium", "share": id, "medium": name, "setup_ms": ms }));
                 }
                 ReceiveEvent::Progress { received, total, bytes_per_sec } => {
@@ -684,10 +780,17 @@ async fn forward_service(mut rx: mpsc::UnboundedReceiver<ServiceEvent>, sh: Shar
                     tracing::warn!(id, ?after, stalled_on = ?matches!(medium, Medium::Bootstrap), "stalled");
                     sh.finish(id, "stalled", None);
                 }
-            },
+            } }
             ServiceEvent::Finished { id, error } => {
+                let conn = id;
                 sh.decisions.lock().unwrap().remove(&id);
                 boot.remove(&id);
+                links.remove(&id);
+                let id = shown.remove(&id).unwrap_or(id);
+                if sh.lost.lock().unwrap().contains_key(&id) || sh.runs_on.lock().unwrap().get(&id).copied().unwrap_or(conn) != conn {
+                    continue; // not over yet
+                }
+                sh.runs_on.lock().unwrap().remove(&id);
                 throttle.0.remove(&id);
                 match error {
                     Some(e) => {
@@ -768,16 +871,24 @@ fn send(sh: &Shared, our_name: &str, device_key: Option<Arc<drift_core::trust::D
     let signal_out = signal.clone();
     let task = tokio::spawn(async move {
         let sh = sh2;
-        // A Drift receiver: if the link dies mid-share, start it again once, on a fresh connection, and
-        // skip the fast link that just died (we won't host Wi-Fi Direct again: LAN or Bluetooth then).
-        // A trusted receiver takes it without asking; the transfer stays the same on screen.
+        // A Drift receiver: if the link dies mid-share, carry on where it stopped on a fresh connection
+        // (`drift_net::resume`), for as long as the receiver keeps what it has. It isn't asked again, and
+        // the transfer stays the same on screen. An older Drift can't: there it starts over, once, without
+        // the fast link that just died.
         let mut allowed: Option<Vec<drift_net::Rung>> = None;
-        for attempt in 0..2u32 {
+        let memory = Arc::new(drift_net::resume::Sending::default());
+        let (mut attempt, mut tries, mut lost_at) = (0u32, 0u32, None::<Instant>);
+        let (mut furthest, mut size) = (0u64, 0u64);
+        loop {
+            let resuming = attempt > 0 && memory.can_resume();
+            // coming back: only show the code if the receiver does ask after all
+            let (mut held_pin, mut ask_at) = (None::<String>, None::<tokio::time::Instant>);
             let (pin_tx, mut pin_rx) = oneshot::channel::<(String, Route)>();
             let cancel = signal.clone();
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
             // with our device key: a Drift receiver can then trust this device ("Always accept")
-            let local = drift_app::local_identity_with(drift_core::endpoint::random_endpoint_id(), device_key.clone());
+            let mut local = drift_app::local_identity_with(drift_core::endpoint::random_endpoint_id(), device_key.clone());
+            local.sending = Some(memory.clone());
             let health = sh.health.clone();
             let target = dev.clone();
             let (items, texts, our_name, allow) = (items.clone(), texts.clone(), our_name.clone(), allowed.clone());
@@ -810,6 +921,7 @@ fn send(sh: &Shared, our_name: &str, device_key: Option<Arc<drift_core::trust::D
                 SendEvent::FileSent { index } => sh.emit.send(json!({ "t": "file", "share": id, "index": index, "state": "sent" })),
                 SendEvent::FileSaved { index } => sh.emit.send(json!({ "t": "file", "share": id, "index": index, "state": "saved" })),
                 SendEvent::WaitingForAccept => {}
+                SendEvent::Resumed { sent } => sh.emit.send(json!({ "t": "progress", "share": id, "done": sent, "total": size, "bps": 0.0 })),
                 SendEvent::Accepted => {
                     sh.emit.send(json!({ "t": "accepted", "share": id, "direction": "outgoing" }));
                     match *link.lock().unwrap() {
@@ -822,8 +934,9 @@ fn send(sh: &Shared, our_name: &str, device_key: Option<Arc<drift_core::trust::D
                     sh.emit.send(json!({ "t": "medium", "share": id, "medium": label_name(medium), "setup_ms": setup.as_millis() as u64 }));
                 }
                 SendEvent::Progress { sent, total, bytes_per_sec } => {
-                    if sent > 0 {
-                        moved = true;
+                    size = total;
+                    if sent > furthest {
+                        (furthest, moved) = (sent, true);
                     }
                     if throttle.ready(id, sent, total) {
                         sh.emit.send(json!({ "t": "progress", "share": id, "done": sent, "total": total, "bps": bytes_per_sec }));
@@ -848,10 +961,25 @@ fn send(sh: &Shared, our_name: &str, device_key: Option<Arc<drift_core::trust::D
                                 *boot_mac.lock().unwrap() = Some(*mac);
                             }
                             boot = if matches!(route, Route::Lan { .. }) { "lan" } else { "bluetooth" };
-                            sh.emit.send(json!({ "t": "waiting", "share": id, "pin": pin, "direction": "outgoing", "name": dev.name }));
+                            if resuming {
+                                held_pin = Some(pin);
+                            } else {
+                                sh.emit.send(json!({ "t": "waiting", "share": id, "pin": pin, "direction": "outgoing", "name": dev.name }));
+                            }
                         }
                     }
-                    Some(ev) = ev_rx.recv() => handle(ev, boot, &mut throttle),
+                    Some(ev) = ev_rx.recv() => {
+                        match &ev {
+                            SendEvent::WaitingForAccept if held_pin.is_some() => ask_at = Some(tokio::time::Instant::now() + Duration::from_millis(2500)),
+                            SendEvent::Accepted => ask_at = None,
+                            _ => {}
+                        }
+                        handle(ev, boot, &mut throttle);
+                    }
+                    _ = async { tokio::time::sleep_until(ask_at.unwrap()).await }, if ask_at.is_some() => {
+                        ask_at = None;
+                        sh.emit.send(json!({ "t": "waiting", "share": id, "pin": held_pin.take(), "direction": "outgoing", "name": dev.name }));
+                    }
                 }
             };
             while let Ok(ev) = ev_rx.try_recv() {
@@ -865,18 +993,37 @@ fn send(sh: &Shared, our_name: &str, device_key: Option<Arc<drift_core::trust::D
                     sh.finish(id, "completed", None);
                     return;
                 }
-                Err(e) if attempt == 0 && dev.drift && connected && moved && !ended => {
-                    tracing::warn!(id, ?last_link, "link lost mid-share: {e:#}; starting it again once");
-                    if matches!(last_link, Some("phone_hosted" | "direct" | "hotspot")) {
-                        allowed = Some(vec![drift_net::Rung::Lan]);
+                Err(e) if dev.drift && !ended && (moved || lost_at.is_some()) && {
+                    if moved {
+                        (lost_at, tries) = (Some(Instant::now()), 0);
                     }
-                    sh.emit.send(json!({ "t": "waiting", "share": id, "direction": "outgoing", "name": dev.name }));
-                    continue;
+                    if memory.can_resume() { lost_at.is_some_and(|t| t.elapsed() < drift_net::resume::RETRY) } else { attempt == 0 }
+                } => {
+                    let carry_on = memory.can_resume();
+                    tracing::warn!(id, ?last_link, tries, carry_on, "link lost mid-share: {e:#}; reconnecting");
+                    sh.emit.send(json!({ "t": "medium", "share": id, "medium": RECONNECTING }));
+                    if !carry_on {
+                        if matches!(last_link, Some("phone_hosted" | "direct" | "hotspot")) {
+                            allowed = Some(vec![drift_net::Rung::Lan]);
+                        }
+                        (furthest, lost_at) = (0, None);
+                        sh.emit.send(json!({ "t": "waiting", "share": id, "direction": "outgoing", "name": dev.name }));
+                    }
+                    // a moment for the receiver to notice too, then longer and longer
+                    let wait = Duration::from_millis(700 << tries.min(3));
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = signal.notified() => {
+                            sh.sends.lock().unwrap().remove(&id);
+                            return sh.finish(id, "cancelled", None);
+                        }
+                    }
+                    (attempt, tries) = (attempt + 1, tries + 1);
                 }
                 Err(e) => {
                     sh.sends.lock().unwrap().remove(&id);
                     tracing::warn!(id, "send failed: {e:#}");
-                    let why = if connected {
+                    let why = if connected || lost_at.is_some() {
                         format!("Lost the link to {}", dev.name)
                     } else if format!("{e:#}").contains(nearby::BT_REFUSED) {
                         format!("{} didn't take the Bluetooth connection. Check Bluetooth is on on both devices, then try again.", dev.name)
@@ -1085,6 +1232,28 @@ mod tests {
         assert_eq!(label_name(Rung::Lan.label()), "lan");
         assert_eq!(label_name("Wi-Fi LAN"), "lan");
         assert_eq!(label_name("Bluetooth"), "bluetooth");
+    }
+
+    /// A share that never upgrades still says which link it came in on (it showed "Bluetooth" on Wi-Fi).
+    #[tokio::test]
+    async fn a_received_share_names_the_link_it_started_on() {
+        for (bootstrap, name) in [(Bootstrap::Lan, "lan"), (Bootstrap::Bluetooth, "bluetooth")] {
+            let dir = std::env::temp_dir().join(format!("drift-boot-{name}-{}", std::process::id()));
+            let (out, seen) = std::sync::mpsc::channel();
+            let (tx, rx) = mpsc::unbounded_channel();
+            let sh = Shared::new(Emit(out), super::trust::Store::load(&dir));
+            let (decision, _answer) = oneshot::channel();
+            let _ = tx.send(ServiceEvent::Connection { id: 1, bootstrap, peer_addr: "192.168.1.4:5".into() });
+            let _ = tx.send(ServiceEvent::Share { id: 1, event: ReceiveEvent::Request {
+                peer: "Desk".into(), pin: "1234".into(), files: vec![], texts: vec![], drift: true, peer_key: None, decision,
+            } });
+            drop(tx);
+            forward_service(rx, sh).await;
+            let events: Vec<Value> = seen.try_iter().flatten().map(|s| serde_json::from_str(&s).unwrap()).collect();
+            let at = events.iter().position(|e| e["t"] == "incoming").expect("incoming");
+            assert_eq!((events[at + 1]["t"].as_str(), events[at + 1]["medium"].as_str()), (Some("medium"), Some(name)));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

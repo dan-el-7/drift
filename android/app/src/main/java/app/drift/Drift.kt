@@ -146,6 +146,9 @@ object Drift {
         private set
     var mode by mutableStateOf(Mode.Direct)
         private set
+    /** Compress what shrinks, with Drift devices that have it on too. */
+    var compress by mutableStateOf(true)
+        private set
     private val prefs get() = app.getSharedPreferences("drift", Context.MODE_PRIVATE)
 
     val visible get() = visibility != Visibility.Hidden
@@ -161,6 +164,7 @@ object Drift {
         linkDetails = prefs.getBoolean("link_details", false)
         look = runCatching { Look.valueOf(prefs.getString("look", null) ?: "Ink") }.getOrDefault(Look.Ink)
         mode = Mode.entries.firstOrNull { it.id == prefs.getString("mode", null) } ?: Mode.Direct
+        compress = prefs.getBoolean("compress", true)
         // keep the picked folder only while we still hold its permission
         saveTree = prefs.getString("save_tree", null)?.let(Uri::parse)
             ?.takeIf { u -> app.contentResolver.persistedUriPermissions.any { it.uri == u && it.isWritePermission } }
@@ -176,6 +180,7 @@ object Drift {
             .put("download_dir", downloadDir.absolutePath)
             .put("data_dir", app.filesDir.absolutePath)
             .put("mode", mode.id)
+            .put("compress", compress)
             .put("version", runCatching { app.packageManager.getPackageInfo(app.packageName, 0).versionName }.getOrNull())
         DeviceKey.secretHex(app)?.let { cfg.put("device_secret", it) }
         started = c.start(cfg)
@@ -207,6 +212,13 @@ object Drift {
         mode = m
         prefs.edit().putString("mode", m.id).apply()
         cmd("settings", "mode" to m.id)
+    }
+
+    /** From the next transfer on. */
+    fun useCompression(on: Boolean) {
+        compress = on
+        prefs.edit().putBoolean("compress", on).apply()
+        cmd("settings", "compress" to on)
     }
 
     fun showLinkDetails(on: Boolean) {
@@ -305,6 +317,7 @@ object Drift {
 
     private fun applyVisibility() {
         val v = if (paused) Visibility.Hidden else visibility
+        android.util.Log.i("Drift", "visibility $v (picked $visibility, in front ${DriftApp.inFront})")
         cmd("visibility", "everyone" to (v == Visibility.TenMinutes || v == Visibility.Always), "trusted" to (v == Visibility.Trusted))
     }
 
@@ -411,7 +424,7 @@ object Drift {
      */
     private fun checkStuckOnBluetooth(t: Transfer) {
         if (t.warnedSlow || t.state != TState.Xfer || t.total < 4_000_000) return
-        if (t.medium != null && t.medium != "bluetooth") return
+        if (t.medium != null && t.medium != "bluetooth") { t.movingSince = 0L; return }
         val now = System.currentTimeMillis()
         if (t.movingSince == 0L) { t.movingSince = now; return }
         if (t.mode == Mode.WifiOnly.id && now - t.movingSince >= 6_000) {
@@ -439,18 +452,21 @@ object Drift {
     * A fast link that stays slow (under 8 MB/s for 10 s, on a big enough file): usually distance. On a
     * hotspot, Wi-Fi 6 mode can do it too (measured: ~3 MB/s on Wi-Fi 6, 82 MB/s on Wi-Fi 5).
     */
+    private const val SLOW_LINK = "Slow link:"
+    private const val WIFI_OFF = "Wi-Fi is off"
     private fun checkSlowLink(t: Transfer) {
         if (t.warnedWeak || t.state != TState.Xfer || t.total < 200_000_000) return
         val m = t.medium ?: return
-        if (m == "bluetooth") return
+        if (m == "bluetooth" || m == "reconnecting") return
         val now = System.currentTimeMillis()
         if (t.bps >= 8_000_000 || t.bps <= 0f) { t.slowSince = 0L; return }
         if (t.slowSince == 0L) { t.slowSince = now; return }
-        if (now - t.slowSince < 10_000) return
+        // on Wi-Fi it's often only on its way to a direct link, which can take half a minute
+        if (now - t.slowSince < if (m == "lan") 45_000 else 10_000) return
         t.warnedWeak = true
         val hotspot = m == "same_hotspot" || m == "hotspot" || hotspotOn()
         notice = Notice(
-            "Slow link: you may be too far from ${t.peer}",
+            "$SLOW_LINK you may be too far from ${t.peer}",
             "Move the devices closer." + if (hotspot) " (On a hotspot, Wi-Fi 6 can slow it down too: set the hotspot to Wi-Fi 5.)" else "",
             lasting = true,
             action = if (hotspot) "Hotspot" to {
@@ -666,7 +682,7 @@ object Drift {
                     // no direct link without Wi-Fi: say so now, not after a minute on Bluetooth
                     cmd("p2p_hosted", "req" to req, "error" to "Wi-Fi is off")
                     transfers.filter { it.state == TState.Waiting || it.state == TState.Xfer }.forEach { it.warnedSlow = true }
-                    notice = Notice("Wi-Fi is off", "This will go over Bluetooth, which is slow. For a direct link, turn Wi-Fi on, then cancel and send again.",
+                    notice = Notice(WIFI_OFF, "This will go over Bluetooth, which is slow. Turn Wi-Fi on and Drift switches to it.",
                         lasting = true, action = "Turn on" to {
                             notice = null
                             runCatching { app.startActivity(Intent(Settings.Panel.ACTION_WIFI).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
@@ -731,7 +747,15 @@ object Drift {
             }
             "accepted" -> find(share)?.let { it.state = TState.Xfer; VisibleService.transferChanged() }
             "mode" -> find(share)?.mode = e.optString("mode")
-            "medium" -> find(share)?.medium = e.optString("medium")
+            "medium" -> find(share)?.let {
+                val m = e.optString("medium")
+                if (m != it.medium) {
+                    if (m != "bluetooth" && m != "reconnecting" && notice?.title == WIFI_OFF) notice = null
+                    it.slowSince = 0L // judge the new link afresh, and take back what was said about the old one
+                    if (it.medium != null && notice?.title?.startsWith(SLOW_LINK) == true) { notice = null; it.warnedWeak = false }
+                }
+                it.medium = m
+            }
             "progress" -> find(share)?.let {
                 it.done = e.optLong("done"); it.total = maxOf(it.total, e.optLong("total")); it.bps = e.optDouble("bps", 0.0).toFloat()
                 if (it.state == TState.Waiting || it.state == TState.Request) it.state = TState.Xfer
@@ -772,6 +796,7 @@ object Drift {
                 }
                 VisibleService.transferChanged()
             } else find(share)?.let { t ->
+                if (notice?.title?.startsWith(SLOW_LINK) == true || notice?.title == WIFI_OFF) notice = null
                 t.state = when (e.optString("outcome")) {
                     "completed" -> TState.Done
                     "declined" -> TState.Declined

@@ -231,6 +231,26 @@ message DriftFrame {
   // Receiver to sender: this file is complete and saved.
   optional int64 saved_payload_id = 3;
   optional DualFrame dual = 4;
+  // With hello: compressed file chunks are fine here (PayloadChunk.flags has 0x100). Used only if both say so.
+  optional bool zip = 5;
+  // With hello, from the receiver: if the first link is the shared network, a direct one follows. The sender
+  // then gives the network only a moment to connect.
+  optional bool direct_follows = 6;
+  // With hello, from the sender: this share's id, the same when it comes back after its link died, and then
+  // the proof that it's the same sender (core/src/resume.rs).
+  optional bytes share_id = 7;
+  optional bytes proof = 8;
+  // With hello, from the receiver: a share whose link dies can be continued.
+  optional bool resumes = 9;
+  // Receiver, before it accepts a share that came back: what it has already.
+  optional HaveFrame have = 10;
+}
+
+message HaveFrame {
+  // For each announced file, in order: bytes from the start, or -1 for a file that's saved.
+  repeated int64 bytes = 1 [packed = true];
+  // That it's the same receiver.
+  optional bytes proof = 2;
 }
 
 // Dual mode's second link.

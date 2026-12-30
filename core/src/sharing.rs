@@ -178,8 +178,43 @@ impl ReceiveSession {
     }
 
     /// The sender is Drift: answer its hello with ours and the connection mode picked here.
-    pub fn set_drift(&mut self, mode: crate::drift::Mode) {
-        self.drift = crate::drift::Peer::new(mode);
+    pub fn set_drift(&mut self, mode: crate::drift::Mode, zip: bool) {
+        self.drift = crate::drift::Peer::new(mode, zip);
+    }
+
+    /// A direct link is set up after the shared network (told to the sender with our hello).
+    pub fn set_direct_follows(&mut self, on: bool) {
+        self.drift.set_follows(on);
+    }
+
+    /// Tell the sender a share whose link dies can be continued. After `set_drift`.
+    pub fn set_resumes(&mut self) {
+        self.drift.set_resumes();
+    }
+
+    /// The introduction is of a share we had begun: say what we have (`have`, by payload id, in the order
+    /// announced), and accept the rest.
+    pub fn resume(&mut self, have: &[(i64, crate::resume::Have)], proof: Vec<u8>) -> Vec<Action> {
+        use crate::resume::Have;
+        if self.state != State::AwaitingDecision {
+            return vec![];
+        }
+        for (id, h) in have {
+            let Some(f) = self.files.get_mut(id) else { continue };
+            match h {
+                Have::Saved => {
+                    (f.received, f.done, f.opened) = (f.file.size, true, true);
+                    self.remaining = self.remaining.saturating_sub(1);
+                }
+                Have::Bytes(n) => f.received = *n as i64,
+            }
+        }
+        let mut out = send_sharing(crate::drift::frame(sh::DriftFrame {
+            have: Some(sh::HaveFrame { bytes: have.iter().map(|h| h.1.to_wire()).collect(), proof: Some(proof) }),
+            ..Default::default()
+        }));
+        out.extend(self.accept());
+        out
     }
 
     pub fn drift(&self) -> &crate::drift::Peer {
@@ -354,7 +389,10 @@ impl ReceiveSession {
                 if offset != f.received {
                     return Err(SessionError::OutOfOrder { id, offset, expected: f.received });
                 }
-                let body = chunk.body.unwrap_or_default();
+                let mut body = chunk.body.unwrap_or_default();
+                if chunk.flags.unwrap_or(0) & crate::payload::PACKED != 0 {
+                    body = crate::zip::unpack(&body).map_err(|e| SessionError::Decode(format!("compressed chunk: {e}")))?;
+                }
                 if !body.is_empty() {
                     f.received += body.len() as i64;
                     if f.received > f.file.size {
@@ -617,6 +655,31 @@ mod tests {
         feed(&mut s, intro(&[(7, "a", 2)], &[]));
         s.accept();
         assert_eq!(s.on_frame(&file_chunk(7, 0, b"abc", false)), Err(SessionError::Oversize { id: 7, size: 2 }));
+    }
+
+    #[test]
+    fn compressed_chunks_are_unpacked_and_still_checked() {
+        let text = b"over and over. ".repeat(1000);
+        let packed = |body: Vec<u8>| {
+            let mut f = file_chunk(7, 0, &[], false);
+            crate::payload::set_packed(&mut f, body);
+            f
+        };
+        let z = crate::zip::pack(&text, 1).unwrap();
+        let session = |size: i64| {
+            let mut s = ReceiveSession::new();
+            feed(&mut s, intro(&[(7, "a", size)], &[]));
+            s.accept();
+            s
+        };
+        let mut s = session(text.len() as i64);
+        let a = s.on_frame(&packed(z.clone())).unwrap();
+        assert!(matches!(&a[1], Action::FileWrite { offset: 0, data, .. } if *data == text), "{a:?}");
+        // the announced size holds for what comes out, not what went in
+        let n = z.len() as i64;
+        assert_eq!(session(n).on_frame(&packed(z)), Err(SessionError::Oversize { id: 7, size: n }));
+        let mut s = session(100);
+        assert!(matches!(s.on_frame(&packed(b"garbage".to_vec())), Err(SessionError::Decode(_))));
     }
 
     #[test]

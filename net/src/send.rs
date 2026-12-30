@@ -9,11 +9,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use drift_core::payload::{self, BwuEvent};
 use drift_core::proto::connections as nc;
+use drift_core::resume::{self, Have};
 use drift_core::secure;
 use drift_core::send::{Action, OutgoingFile, SendSession, State};
 use drift_core::ukey2::{ClientHandshake, HandshakeResult, Role};
 use prost::Message;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, mpsc};
 
@@ -32,6 +33,8 @@ const CHUNK: usize = 512 * 1024;
 /// already written must drain over Bluetooth before the phone switches.
 const SLOW_CHUNK: usize = 32 * 1024;
 const INFLIGHT: usize = 8;
+/// Nothing heard and nothing sent for this long: the link is dead.
+const SILENT: Duration = Duration::from_secs(8);
 /// Chunk size on a network link that turns out slow (weak Wi-Fi, ~1 MB/s): 8 queued full-size chunks
 /// would hold every control frame back for seconds.
 const WEAK_CHUNK: usize = 64 * 1024;
@@ -178,6 +181,8 @@ pub enum SendEvent {
     FileSaved { index: usize },
     /// The mode both sides follow in this share.
     Mode(crate::mode::Mode),
+    /// The receiver carries on with a share whose link had died; it has this much already.
+    Resumed { sent: u64 },
     /// Dual mode: both links are in use (true), or the second one didn't help and was dropped.
     BothLinks(bool),
     MediumChanged { medium: &'static str, setup: Duration },
@@ -194,6 +199,7 @@ async fn join_path(
     platform: Arc<dyn Platform>,
     // Some for a Drift receiver: on Wi-Fi Direct it connects out to us instead (offer_reverse)
     reverse: Option<Writer>,
+    lan_limit: Duration,
 ) -> Result<(BoxRead, BoxWrite, bool, &'static str, Option<crate::upgrade::Guard>)> {
     let medium = info.medium.and_then(|m| UpiMedium::try_from(m).ok());
     let encrypted = !info.supports_disabling_encryption.unwrap_or(false);
@@ -207,9 +213,8 @@ async fn join_path(
         }
         // a Drift phone receiving hosts a Wi-Fi Direct group; we join it on our P2P adapter
         Some(UpiMedium::WifiDirect) if reverse.is_some() => {
-            let joined = crate::upgrade::join_group_only(&*platform, &info).await?;
-            let (rd, wr) = crate::upgrade::offer_reverse(reverse.as_ref().unwrap(), &joined.local_ip, Duration::from_secs(20)).await?;
-            return Ok((rd, wr, encrypted, Rung::PhoneHosted.label(), Some(joined.guard)));
+            let (rd, wr, guard) = crate::upgrade::join_group_reverse(&*platform, &info, reverse.as_ref().unwrap()).await?;
+            return Ok((rd, wr, encrypted, Rung::PhoneHosted.label(), Some(guard)));
         }
         Some(UpiMedium::WifiDirect) => {
             let (s, g) = crate::upgrade::join_direct(&*platform, &info).await?;
@@ -223,7 +228,7 @@ async fn join_path(
             if crate::upgrade::local_ip_towards(addr.0).is_ok_and(crate::upgrade::on_mobile_data) {
                 bail!("not on the receiver's network (only mobile data here)"); // don't wait out a timeout
             }
-            let s = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(addr)).await.map_err(|_| anyhow!("LAN connect timeout"))??;
+            let s = tokio::time::timeout(lan_limit, TcpStream::connect(addr)).await.map_err(|_| anyhow!("LAN connect timeout"))??;
             (crate::channel::Link::new(s), "Wi-Fi LAN")
         }
         other => bail!("unsupported upgrade medium {other:?}"),
@@ -274,7 +279,7 @@ async fn open_for_send(path: &std::path::Path) -> std::io::Result<tokio::fs::Fil
 pub const SAME_HOTSPOT: &str = "Same hotspot";
 
 /// Stream every file in order with flow control. Returns bytes sent.
-async fn stream_files(files: Vec<(PathBuf, OutgoingFile)>, writer: Writer, sent: Arc<AtomicU64>, fast: Arc<AtomicBool>, hold: Arc<AtomicBool>, events: mpsc::UnboundedSender<SendEvent>, inflight: Arc<Semaphore>, lanes: Option<Arc<crate::dual::Lanes>>) -> Result<()> {
+async fn stream_files(files: Vec<(PathBuf, OutgoingFile)>, from: Vec<Have>, writer: Writer, sent: Arc<AtomicU64>, fast: Arc<AtomicBool>, hold: Arc<AtomicBool>, events: mpsc::UnboundedSender<SendEvent>, inflight: Arc<Semaphore>, lanes: Option<Arc<crate::dual::Lanes>>, zip: bool) -> Result<()> {
     let mut number = 0i32; // of the next chunk, in Dual mode
     // one chunk on its way: on whichever link has room, or the only one
     let send = async |mut f: nc::OfflineFrame, bytes: u64, number: &mut i32| match &lanes {
@@ -290,9 +295,47 @@ async fn stream_files(files: Vec<(PathBuf, OutgoingFile)>, writer: Writer, sent:
     let (t_all, mut all_bytes) = (Instant::now(), 0u64);
     // small chunks until the link shows it's fast
     let (mut weak, mut since, mut since_bytes) = (true, Instant::now(), 0u64);
+    let mut wire_bytes = 0u64;
+    let mut packer = crate::pack::Packer::new(zip);
+    // the chunks whose turn it is, out on the link
+    macro_rules! flush {
+        ($while:expr) => {
+            while $while {
+                while hold.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                // on a slow link packing is always worth the wait
+                let idle = async {
+                    if fast.load(Ordering::Relaxed) { let _ = inflight.acquire_many(INFLIGHT as u32).await; } else { std::future::pending::<()>().await }
+                };
+                let Some(o) = packer.next(idle).await else { break };
+                if !send(o.frame, o.wire, &mut number).await {
+                    bail!("connection closed while sending");
+                }
+                packer.sent();
+                all_bytes += o.bytes;
+                wire_bytes += o.wire;
+                sent.fetch_add(o.bytes, Ordering::Relaxed);
+                if let Some(index) = o.ends {
+                    let _ = events.send(SendEvent::FileSent { index });
+                }
+                let dt = since.elapsed();
+                if dt >= Duration::from_millis(500) {
+                    let rate = (wire_bytes - since_bytes) as f64 / dt.as_secs_f64();
+                    weak = rate < if weak { 10e6 } else { 5e6 };
+                    (since, since_bytes) = (Instant::now(), wire_bytes);
+                }
+            }
+        };
+    }
     for (index, (path, f)) in files.into_iter().enumerate() {
+        let Have::Bytes(start) = from[index] else { continue }; // it's there and saved
         let mut file = open_for_send(&path).await.with_context(|| format!("open {}", path.display()))?;
-        let mut offset: i64 = 0;
+        if start > 0 {
+            file.seek(std::io::SeekFrom::Start(start)).await?;
+        }
+        let name: Arc<str> = f.name.as_str().into();
+        let mut offset = start as i64;
         loop {
             while hold.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -318,25 +361,17 @@ async fn stream_files(files: Vec<(PathBuf, OutgoingFile)>, writer: Writer, sent:
                 break;
             }
             buf.truncate(n);
-            if !send(payload::file_chunk(f.payload_id, f.size, &f.name, offset, buf, false), n as u64, &mut number).await {
-                bail!("connection closed while sending");
-            }
+            packer.push(index, f.payload_id, f.size, &name, offset, buf, false).await;
             offset += n as i64;
-            all_bytes += n as u64;
-            sent.fetch_add(n as u64, Ordering::Relaxed);
-            let dt = since.elapsed();
-            if dt >= Duration::from_millis(500) {
-                let rate = (all_bytes - since_bytes) as f64 / dt.as_secs_f64();
-                weak = rate < if weak { 10e6 } else { 5e6 };
-                (since, since_bytes) = (Instant::now(), all_bytes);
-            }
+            flush!(packer.due());
         }
         if offset != f.size {
             bail!("{} changed size while sending ({} != {})", f.name, offset, f.size);
         }
-        send(payload::file_chunk(f.payload_id, f.size, &f.name, offset, vec![], true), 0, &mut number).await;
-        let _ = events.send(SendEvent::FileSent { index });
+        packer.push(index, f.payload_id, f.size, &name, offset, vec![], true).await;
+        flush!(packer.due());
     }
+    flush!(!packer.is_empty());
     if let Some(l) = &lanes {
         if !l.finish().await {
             bail!("connection closed while sending");
@@ -344,6 +379,7 @@ async fn stream_files(files: Vec<(PathBuf, OutgoingFile)>, writer: Writer, sent:
     }
     // Wait until everything queued has actually been written.
     let _ = inflight.acquire_many(INFLIGHT as u32).await;
+    packer.report();
     crate::stats::report("send pipeline", all_bytes, t_all.elapsed());
     Ok(())
 }
@@ -469,10 +505,12 @@ pub async fn run_items(
     cancel: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<()> {
     let mut files = vec![];
+    let mut stamps = vec![];
     for i in items {
         let meta = tokio::fs::metadata(&i.path).await.with_context(|| format!("stat {}", i.path.display()))?;
         let name = i.name();
         let f = OutgoingFile::new(&name, meta.len() as i64, drift_core::send::mime_for(&name)).in_folder(i.parent);
+        stamps.push((meta.len(), meta.modified().ok()));
         files.push((i.path, f));
     }
     let mut boot_slot = conn.boot_slot.take();
@@ -502,12 +540,18 @@ pub async fn run_items(
     let mut lanes: Option<Arc<crate::dual::Lanes>> = None;
     let (side_tx, mut side_rx) = mpsc::unbounded_channel::<Result<Writer>>();
     let mut mode_told = false;
+    // this share's id, and its secret if it's coming back after its link died
+    let share = local.sending.as_ref().filter(|_| peer_drift && texts.is_empty()).map(|s| s.begin(stamps));
     let mut session = SendSession::with_texts(files.iter().map(|(_, f)| f.clone()).collect(), texts);
     if let Some(k) = &local.device_key {
         session.set_trust(k.clone(), conn.handshake.auth_string, conn.peer_drift);
     }
     if peer_drift {
-        session.set_drift(our_mode);
+        session.set_drift(our_mode, local.zip.unwrap_or_else(crate::compress::ours));
+        if let Some(s) = &share {
+            let proof = s.1.map(|secret| resume::proof(&secret, resume::SENDER, &s.0, &conn.handshake.auth_string)).unwrap_or_default();
+            session.set_share(s.0, proof);
+        }
     }
     for a in session.start() {
         if let Action::Send(f) = a {
@@ -542,6 +586,7 @@ pub async fn run_items(
     let mut peer_key_told = false;
     let mut saved = std::collections::HashSet::new();
     let mut last_heard = Instant::now();
+    let mut last_moved = (Instant::now(), 0u64);
     let result: Result<()> = async {
         loop {
             let actions = tokio::select! {
@@ -599,10 +644,12 @@ pub async fn run_items(
                                     let info = b.upgrade_path_info.clone().unwrap_or_default();
                                     tracing::info!(medium = ?info.medium, "phone offers upgrade path");
                                     joins += 1;
+                                    // a step on the way to a direct link: quick or not at all
+                                    let lan_limit = if session.drift().direct_follows() { Duration::from_millis(2500) } else { Duration::from_secs(8) };
                                     let (tx, eid, pf, w) = (up_tx.clone(), eid.clone(), join_platform.clone(), writer.clone());
                                     tokio::spawn(async move {
                                         let t0 = Instant::now();
-                                        let r = join_path(info, eid, pf, peer_drift.then_some(w)).await.map(|(r, w, e, l, g)| (r, w, e, l, g, t0.elapsed()));
+                                        let r = join_path(info, eid, pf, peer_drift.then_some(w), lan_limit).await.map(|(r, w, e, l, g)| (r, w, e, l, g, t0.elapsed()));
                                         let _ = tx.send(r);
                                     });
                                 }
@@ -706,6 +753,15 @@ pub async fn run_items(
                         hold.store(false, Ordering::Relaxed);
                         tracing::info!(?held, why, "resuming file data");
                     }
+                    // It answers our keep-alive (every 5 s), whatever the link carries. Silence, and nothing going
+                    // out either: the link is dead. The system only says so after 15-20 s.
+                    let s = sent.load(Ordering::Relaxed);
+                    if s != last_moved.1 {
+                        last_moved = (Instant::now(), s);
+                    }
+                    if peer_drift && matches!(session.state(), State::Streaming | State::Sent) && last_heard.elapsed() > SILENT && last_moved.0.elapsed() > SILENT {
+                        bail!("the link went silent");
+                    }
                     // it sends a keep-alive every 10 s, however slow the link
                     if peer_drift && session.state() == State::Sent && last_heard.elapsed() > Duration::from_secs(60) {
                         bail!("nothing heard from the receiver for a minute");
@@ -760,6 +816,23 @@ pub async fn run_items(
                     }
                     Action::StartStreaming => {
                         let _ = events.send(SendEvent::Accepted);
+                        let mut from = vec![Have::Bytes(0); order.len()];
+                        if let (Some(memory), Some((id, secret))) = (&local.sending, &share) {
+                            // the receiver has part of it, and is the one we began with
+                            let known = secret.zip(session.have()).filter(|(s, (_, proof))| resume::verify(s, resume::RECEIVER, id, &conn.handshake.auth_string, proof));
+                            if let Some((_, (have, _))) = known {
+                                from = have.iter().zip(&order).map(|(h, (_, size))| match h { Have::Bytes(n) => Have::Bytes((*n).min(*size as u64)), h => *h }).collect();
+                                let there: u64 = from.iter().zip(&order).map(|(h, (_, size))| match h { Have::Saved => *size as u64, Have::Bytes(n) => *n }).sum();
+                                saved.extend(from.iter().zip(&order).filter(|(h, _)| **h == Have::Saved).map(|(_, (id, _))| *id));
+                                sent.store(there, Ordering::Relaxed);
+                                window.1 = there;
+                                tracing::info!(there, total, "the receiver has part of this already; carrying on");
+                                let _ = events.send(SendEvent::Resumed { sent: there });
+                                memory.accepted(secret.unwrap(), true);
+                            } else {
+                                memory.accepted(conn.handshake.resume_secret(), session.drift().resumes());
+                            }
+                        }
                         if !fast.load(Ordering::Relaxed) && gate.start(Instant::now()) {
                             hold.store(true, Ordering::Relaxed);
                         }
@@ -771,9 +844,10 @@ pub async fn run_items(
                             lanes = Some(Arc::new(crate::dual::Lanes::new(writer.clone(), inflight.clone(), Box::new(move |on| { let _ = tell.send(SendEvent::BothLinks(on)); }))));
                         }
                         let two = lanes.clone();
+                        let zip = session.drift().zip();
                         let fs = files_opt.take().unwrap_or_default();
                         streamer = Some(tokio::spawn(async move {
-                            let _ = d.send(stream_files(fs, w, s, fa, ho, ev, inflight, two).await);
+                            let _ = d.send(stream_files(fs, from, w, s, fa, ho, ev, inflight, two, zip).await);
                         }).abort_handle());
                     }
                     Action::Declined(status) => {

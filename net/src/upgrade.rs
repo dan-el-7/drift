@@ -61,6 +61,10 @@ impl Rung {
     pub fn disrupts_phone(self) -> bool {
         matches!(self, Rung::PcHostedHotspot | Rung::PeerHostedHotspot)
     }
+    /// Wi-Fi Direct, whoever hosts it.
+    pub fn is_direct(self) -> bool {
+        matches!(self, Rung::PcHostedDirect | Rung::PhoneHosted)
+    }
     /// Uses the network both devices are on (all Wi-Fi only mode allows).
     pub fn is_lan(self) -> bool {
         matches!(self, Rung::Lan | Rung::PeerHostedLan)
@@ -140,6 +144,9 @@ pub trait Platform: Send + Sync + 'static {
     fn ensure_firewall(&self) -> Result<()> {
         Ok(())
     }
+    /// A direct link we joined turned out dead: really close it (it may be kept for the next share), or the
+    /// next try gets the same one back. Not while another share uses it.
+    fn drop_dead_links(&self) {}
     /// F5: remove default routes left on Wi-Fi Direct subnets. Returns how many.
     fn cleanup_routes(&self) -> Result<usize> {
         Ok(0)
@@ -154,6 +161,8 @@ pub enum UpgradeEvent {
     /// `informed`: the phone had already been sent this path (F13).
     Failed { rung: Rung, reason: String, informed: bool },
     PeerWaitExpired { rung: Rung },
+    /// Time to try for the direct link again.
+    TryAgain,
 }
 
 /// Local IPv4 address of the interface that routes to `peer`.
@@ -185,6 +194,8 @@ pub struct Timeouts {
     /// After our side gave up on a path the phone was told about, how long to wait
     /// for the phone's own UPGRADE_FAILURE before offering anything else (F13).
     pub peer_failure_wait: Duration,
+    /// Before trying for a direct link again (then twice, three times as long...).
+    pub retry: Duration,
 }
 
 impl Default for Timeouts {
@@ -195,6 +206,7 @@ impl Default for Timeouts {
             lan: Duration::from_secs(8),
             role_switch: Duration::from_secs(10),
             peer_failure_wait: Duration::from_secs(45),
+            retry: Duration::from_secs(8),
         }
     }
 }
@@ -224,10 +236,22 @@ pub struct Upgrader {
     peer_drift: bool,
     /// We share one hop (a laptop on the phone's hotspot): LAN is final, nothing beats it.
     single_hop: bool,
+    /// The shared network is tried first, as a step towards the direct link.
+    lan_first: bool,
+    /// Receiving from Drift: a failed direct link is tried again while the share goes on.
+    retries: Option<u32>,
+    retry_planned: bool,
 }
 
 fn is_hosted(r: Rung) -> bool {
     matches!(r, Rung::PcHostedHotspot | Rung::PcHostedDirect)
+}
+
+/// Hosted rungs that get benched after failures (F6): Windows' group can be up and yet unusable for a
+/// while. A phone's isn't like that, and benching it kept a phone on slow Wi-Fi for 10 minutes because a
+/// PC had been slow to join twice.
+fn benched_on_failure(r: Rung) -> bool {
+    is_hosted(r) && !cfg!(target_os = "android")
 }
 
 impl Upgrader {
@@ -263,6 +287,9 @@ impl Upgrader {
                 allow_disruptive: false,
                 peer_drift: false,
                 single_hop: false,
+                lan_first: false,
+                retries: None,
+                retry_planned: false,
             },
             events_rx,
         )
@@ -327,27 +354,30 @@ impl Upgrader {
 
     /// Start the next possible rung, if any and if nothing is in progress.
     pub fn advance(&mut self) {
+        self.next_rung();
+        self.plan_retry();
+    }
+
+    fn next_rung(&mut self) {
         if self.busy() || (self.active.is_some() && !self.improvable()) {
             return;
         }
-        if self.active.is_some() {
-            // already on LAN: only something better is worth a second handover
-            while matches!(self.ladder.front(), Some(Rung::Lan | Rung::PeerHostedLan)) {
-                self.ladder.pop_front();
-            }
-            if self.ladder.is_empty() {
-                return;
-            }
-            tracing::info!(next = ?self.ladder.front(), "on LAN for now; setting up the faster link");
-        }
         // F6: skip hosted rungs while they're benched.
         while let Some(&r) = self.ladder.front() {
-            if is_hosted(r) && !self.health.hosted_ok() {
+            if benched_on_failure(r) && !self.health.hosted_ok() {
                 tracing::info!(rung = ?r, "skipping: PC-hosted group marked unhealthy");
                 self.ladder.pop_front();
             } else {
                 break;
             }
+        }
+        if self.active.is_some() {
+            // already on LAN: only something better is worth a second handover
+            self.ladder.retain(|r| !r.is_lan());
+            if self.ladder.is_empty() {
+                return;
+            }
+            tracing::info!(next = ?self.ladder.front(), "on LAN for now; setting up the faster link");
         }
         let Some(&rung) = self.ladder.front() else { return };
         if rung.disrupts_phone() && !self.allow_disruptive {
@@ -406,6 +436,7 @@ impl Upgrader {
                     return None; // stale (attempt was cancelled)
                 }
                 self.current = None;
+                self.note_lan_first(rung, true);
                 if is_hosted(rung) {
                     self.health.record_hosted_success();
                 }
@@ -426,7 +457,8 @@ impl Upgrader {
                     return None;
                 }
                 self.current = None;
-                if is_hosted(rung) && informed {
+                self.note_lan_first(rung, false);
+                if benched_on_failure(rung) && informed {
                     self.health.record_hosted_failure();
                 }
                 if informed {
@@ -452,6 +484,16 @@ impl Upgrader {
                     } else {
                         tracing::warn!(rung = ?rung, %reason, "attempt failed before the phone was involved; trying next");
                     }
+                    self.advance();
+                }
+                None
+            }
+            UpgradeEvent::TryAgain => {
+                self.retry_planned = false;
+                if !self.busy() && self.ladder.is_empty() && self.active.is_none_or(|r| r.is_lan()) {
+                    // all of them: from Bluetooth the network may be back too
+                    self.ladder = self.configured.iter().copied().collect();
+                    tracing::info!("trying for the direct link again");
                     self.advance();
                 }
                 None
@@ -482,6 +524,41 @@ impl Upgrader {
     /// On the peer's hotspot (or it on ours): LAN is final, no second handover.
     pub fn set_single_hop(&mut self, v: bool) {
         self.single_hop = v;
+    }
+
+    /// Keep trying for the direct link after it failed (the side that picks the links: the receiver).
+    pub fn keep_trying(&mut self) {
+        self.retries = Some(0);
+    }
+
+    /// Nothing left to try, and still on something slow: come back to the direct link in a while.
+    fn plan_retry(&mut self) {
+        let Some(n) = self.retries else { return };
+        let slow = self.active.is_none_or(|r| r.is_lan());
+        if self.retry_planned || n >= 6 || !slow || self.single_hop || self.busy() || !self.ladder.is_empty() || !self.configured.iter().any(|r| r.is_direct()) {
+            return;
+        }
+        self.retries = Some(n + 1);
+        self.retry_planned = true;
+        let wait = self.timeouts.retry * (n + 1);
+        tracing::info!(?wait, "staying on this link for now; trying for the direct one again later");
+        let tx = self.events_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            let _ = tx.send(UpgradeEvent::TryAgain);
+        });
+    }
+
+    pub fn set_lan_first(&mut self, v: bool) {
+        self.lan_first = v;
+    }
+
+    /// The first step's result: remembered, so a network that keeps devices apart costs its 2.5 s once.
+    fn note_lan_first(&mut self, rung: Rung, worked: bool) {
+        if self.lan_first && rung.is_lan() && self.active.is_none() {
+            self.lan_first = false;
+            self.health.record_lan_first(worked);
+        }
     }
 
     pub fn set_peer_drift(&mut self, drift: bool) {
@@ -535,10 +612,11 @@ impl Upgrader {
             BwuEvent::UpgradeFailure => {
                 if let Some(a) = self.current.take() {
                     tracing::warn!(rung = ?a.rung, "phone reported UPGRADE_FAILURE; trying next");
-                    if is_hosted(a.rung) {
+                    if benched_on_failure(a.rung) {
                         self.health.record_hosted_failure();
                     }
                     a.task.abort(); // drops the listener / group guard
+                    self.note_lan_first(a.rung, false);
                     self.advance();
                 } else if let Some(r) = self.awaiting_peer.take() {
                     tracing::info!(rung = ?r, "phone gave up too; trying next");
@@ -553,7 +631,7 @@ impl Upgrader {
     /// what we were on, so the phone's retry goes straight to the next rung.
     pub fn on_stall(&mut self) {
         if let Some(r) = self.active {
-            if is_hosted(r) {
+            if benched_on_failure(r) {
                 self.health.record_hosted_stall();
             }
         }
@@ -820,9 +898,8 @@ async fn join_phone_group(platform: &dyn Platform, writer: &Writer, path_rx: one
         .map_err(|_| anyhow!("attempt cancelled"))?;
     let encrypted = !info.supports_disabling_encryption.unwrap_or(false);
     if reverse {
-        let joined = join_group_only(platform, &info).await?;
-        let (rd, wr) = offer_reverse(writer, &joined.local_ip, Duration::from_secs(20)).await?;
-        return Ok((rd, wr, encrypted, Some(joined.guard)));
+        let (rd, wr, guard) = join_group_reverse(platform, &info, writer).await?;
+        return Ok((rd, wr, encrypted, Some(guard)));
     }
     let (sock, guard) = join_direct(platform, &info).await?;
     let (mut rd, mut wr) = tokio::io::split(sock);
@@ -860,6 +937,22 @@ pub(crate) async fn join_direct(platform: &dyn Platform, info: &Upi) -> Result<(
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     bail!("connect {gw}:{port}: {}", last_err.unwrap_or_default())
+}
+
+/// Join a Drift host's group and have it connect to us there. A link kept from the last share opens at
+/// once, even when it's dead; one that doesn't answer is closed, so the next try joins afresh.
+pub(crate) async fn join_group_reverse(platform: &dyn Platform, info: &Upi, writer: &Writer) -> Result<(BoxRead, BoxWrite, Guard)> {
+    let t = Instant::now();
+    let joined = join_group_only(platform, info).await?;
+    let wait = if t.elapsed() < Duration::from_secs(1) { Duration::from_secs(6) } else { Duration::from_secs(20) };
+    match offer_reverse(writer, &joined.local_ip, wait).await {
+        Ok((rd, wr)) => Ok((rd, wr, joined.guard)),
+        Err(e) => {
+            drop(joined);
+            platform.drop_dead_links();
+            Err(e)
+        }
+    }
 }
 
 /// Join the peer's Wi-Fi Direct group (no connection yet).
@@ -971,6 +1064,7 @@ mod tests {
             lan: Duration::from_millis(80),
             role_switch: Duration::from_millis(80),
             peer_failure_wait: Duration::from_secs(30),
+            retry: Duration::from_secs(8),
         }
     }
 

@@ -206,6 +206,8 @@ async fn main() -> Result<()> {
             ServiceEvent::Warning(w) => println!("! {w}"),
             ServiceEvent::Connection { id, bootstrap, peer_addr } => println!("[{id}] connection over {bootstrap:?} from {peer_addr}"),
             ServiceEvent::Share { id, event } => match event {
+                ReceiveEvent::Resumed { received, .. } => println!("[{id}] carrying on after {received} bytes"),
+                ReceiveEvent::Interrupted { .. } => println!("[{id}] the link died; waiting for the sender"),
                 ReceiveEvent::Request { peer, pin, files, texts, decision, .. } => {
                     println!("[{id}] {peer} wants to send (PIN {pin}):");
                     for f in &files {

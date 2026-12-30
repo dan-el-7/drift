@@ -40,10 +40,11 @@ public sealed unsafe partial class NativeCore : ICore
     private static byte[] Z(string s) => Encoding.UTF8.GetBytes(s + "\0");
 
     public void SetMode(string mode) => Command(new { c = "settings", mode });
-    public void Start(string deviceName, string downloadDir, string mode = "direct")
+    public void SetCompress(bool on) => Command(new { c = "settings", compress = on });
+    public void Start(string deviceName, string downloadDir, string mode = "direct", bool compress = true)
     {
         _self = GCHandle.Alloc(this);
-        var cfg = Z(JsonSerializer.Serialize(new { device_name = deviceName, download_dir = downloadDir, version = Shell.Updates.Version ?? "dev", mode }));
+        var cfg = Z(JsonSerializer.Serialize(new { device_name = deviceName, download_dir = downloadDir, version = Shell.Updates.Version ?? "dev", mode, compress }));
         fixed (byte* p = cfg) _handle = drift_start(p, &OnEvent, GCHandle.ToIntPtr(_self));
         if (_handle == 0) Event?.Invoke(new CoreEvent { T = "warning", Text = "Drift's engine failed to start." });
     }

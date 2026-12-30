@@ -7,3 +7,7 @@ members = ["app", "cli", "core", "design", "ffi", "net", "platform-win"]
 inherits = "release"
 incremental = true
 codegen-units = 16
+
+# C code: tests would crawl without it
+[profile.dev.package.zstd-sys]
+opt-level = 3

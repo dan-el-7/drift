@@ -53,6 +53,7 @@ public sealed partial class MainWindow : Window
         public bool WarnedSlow;
         public long SlowSinceMs;         // on a fast link: since when it has been slow (0 = it isn't)
         public bool WarnedWeak;
+        public readonly Steady Steady = new(); // speed and time left, as shown
         public bool IsLink => TextKind == "url" && TextBody is { } u && (u.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || u.StartsWith("https://", StringComparison.OrdinalIgnoreCase));
         public long EndedMs;
         public double P => Total > 0 ? Math.Clamp((double)Done / Total, 0, 1) : 0;
@@ -79,6 +80,8 @@ public sealed partial class MainWindow : Window
         public bool TrustedOnly { get; set; }
         /// How transfers travel: direct | dual | wifi (ModePicker).
         public string Mode { get; set; } = "direct";
+        /// Compress what shrinks, with Drift devices that have it on too.
+        public bool Compress { get; set; } = true;
         /// "Send with Drift" in Explorer's right-click menu.
         public bool ExplorerMenu { get; set; } = true;
         /// Start Drift when you sign in to Windows.
@@ -93,7 +96,7 @@ public sealed partial class MainWindow : Window
     private IStageRenderer _renderer = new InkRenderer();
     private Palette _pal;
     private readonly Stopwatch _clock = Stopwatch.StartNew();
-    private double _last, _tick, _lastDraw;
+    private double _steady, _last, _tick, _lastDraw;
     private int _cancelledBeforeId;                 // sends cancelled before the core gave them an id
     private readonly HashSet<ulong> _ignoredShares = new();
     private Settings _s = new();
@@ -155,7 +158,7 @@ public sealed partial class MainWindow : Window
             _notices?.Dispose();
             _core.Dispose();
         };
-        _core.Start(_s.Name, _s.Folder, _s.Mode); // the name phones show
+        _core.Start(_s.Name, _s.Folder, _s.Mode, _s.Compress); // the name phones show
         ApplyVisibility();               // the app opens visible for 10 minutes, unless set otherwise
         // only the installed app: a dev build would point the menu at itself
         if (Shell.Updates.Version != null && !IsPackaged && _core is not MockCore && _s.ExplorerMenu) Shell.ExplorerMenu.Refresh();
@@ -234,7 +237,12 @@ public sealed partial class MainWindow : Window
         {
             case "warning":
                 ShowNotice(e.Text ?? "Something needs a look", e.Detail,
-                    action: e.Code == "quick_share" ? ("Quit it", QuitGoogleQuickShare) : null);
+                    action: e.Code switch
+                    {
+                        "quick_share" => ("Quit it", QuitGoogleQuickShare),
+                        "bluetooth_silent" => ("Restart Bluetooth", () => _ = ResetBluetooth()),
+                        _ => null,
+                    });
                 if (!InFront) _notices?.Failed(e.Text ?? "Drift needs a look");
                 break;
             case "device_found" when e.Id != null && _route == Route.Devices:
@@ -294,7 +302,12 @@ public sealed partial class MainWindow : Window
                 t.Mode = e.Mode;
                 break;
             case "medium" when Find(e.Share) is { } t:
-                t.Medium = e.Medium ?? t.Medium;
+                if (e.Medium is { } link && link != t.Medium)
+                {
+                    t.SlowSinceMs = 0; // judge the new link afresh, and take back what was said about the old one
+                    if (HideSlowNotice()) t.WarnedWeak = false;
+                    t.Medium = link;
+                }
                 if (e.SetupMs > 0) t.SetupMs = e.SetupMs;
                 break;
             case "progress" when Find(e.Share) is { } t:
@@ -395,6 +408,7 @@ public sealed partial class MainWindow : Window
 
     private void Finish(Transfer t, TState state, string? msg)
     {
+        HideSlowNotice();
         _notices?.Remove(t.Share);
         EndBlitz();
         if (!InFront)
@@ -575,6 +589,10 @@ public sealed partial class MainWindow : Window
         }
         Headline.Text = h;
         Subline.Text = p;
+        var numbers = _route == Route.Transfer && t is { State: TState.Xfer };
+        Numbers.Visibility = numbers ? Visibility.Visible : Visibility.Collapsed;
+        if (numbers) Numbers.Show(t!.P, t.Steady);
+        Dock.Margin = new Thickness(18, 0, 18, numbers ? 186 : 128); // clear of the headline
         // Rebuild the buttons only when they change (never under the pointer on a timer tick).
         var actSig = string.Join("|", acts.Select(b => b.Content as string)) + _route;
         if (fresh || actSig != _actSig)
@@ -598,7 +616,7 @@ public sealed partial class MainWindow : Window
     private string XferLine(Transfer t)
     {
         if (t.State != TState.Xfer) return "Waiting";
-        var line = $"{Mb(t.Done)} of {Mb(t.Size)} · {Math.Floor(t.P * 100)}%";
+        var line = $"{Mb(t.Done)} of {Mb(t.Size)}";
         // Link details: whether this PC kept its internet goes here (the title bar has no room)
         if (_s.Details && t.StayedOnline is { } on) line += on ? " · PC online" : " · PC went offline";
         return line;
@@ -610,6 +628,7 @@ public sealed partial class MainWindow : Window
     private string LinkName(Transfer t) => t.Medium switch
     {
         "bluetooth" => "Bluetooth",
+        "reconnecting" => "Reconnecting",
         "lan" => "Wi-Fi",
         "hotspot" or "direct" or "phone_hosted" => "Direct link",
         "same_hotspot" => "Hotspot",
@@ -621,7 +640,7 @@ public sealed partial class MainWindow : Window
     /// stayed online while it ran (the point of a direct link).
     private string LinkDetail(Transfer t, bool live = false)
     {
-        // live, in the title bar beside the rate (~27 mono characters): short names only
+        // live, under the device's name: short names only
         if (live) return t.Medium switch
         {
             "lan" => "Wi-Fi LAN",
@@ -646,15 +665,14 @@ public sealed partial class MainWindow : Window
         return string.Join(" · ", parts);
     }
 
-    private static string Rate(double bps) => bps >= 10e6 ? $"{bps / 1e6:0} MB/s" : $"{bps / 1e6:0.0} MB/s";
-
     /// A transfer still on Bluetooth 35 s after it started moving (and big enough to matter): say why,
     /// once. From here we can't see the phone's Wi-Fi or hotspot, so name both likely causes.
     private void CheckStuckOnBluetooth()
     {
         foreach (var t in _transfers)
         {
-            if (t.WarnedSlow || t.State != TState.Xfer || t.Size < 4_000_000 || t.Medium != "bluetooth") continue;
+            if (t.WarnedSlow || t.State != TState.Xfer || t.Size < 4_000_000) continue;
+            if (t.Medium != "bluetooth") { t.MovingSinceMs = 0; continue; }
             var now = _clock.ElapsedMilliseconds;
             if (t.MovingSinceMs == 0) { t.MovingSinceMs = now; continue; }
             // Wi-Fi only, and the network doesn't connect the two: no direct link is coming
@@ -678,14 +696,15 @@ public sealed partial class MainWindow : Window
         // on the phone's hotspot, its Wi-Fi 6 mode can do it too (measured: ~3 MB/s vs 82 MB/s on Wi-Fi 5)
         foreach (var t in _transfers)
         {
-            if (t.WarnedWeak || t.State != TState.Xfer || t.Size < 200_000_000 || t.Medium == "bluetooth") continue;
+            if (t.WarnedWeak || t.State != TState.Xfer || t.Size < 200_000_000 || t.Medium is "bluetooth" or "reconnecting") continue;
             var now = _clock.ElapsedMilliseconds;
             if (t.Bps >= 8_000_000 || t.Bps <= 0) { t.SlowSinceMs = 0; continue; }
             if (t.SlowSinceMs == 0) { t.SlowSinceMs = now; continue; }
-            if (now - t.SlowSinceMs < 10_000) continue;
+            // on Wi-Fi it's often only on its way to a direct link, which can take half a minute
+            if (now - t.SlowSinceMs < (t.Medium == "lan" ? 45_000 : 10_000)) continue;
             t.WarnedWeak = true;
             var hotspot = t.Medium is "same_hotspot" or "hotspot";
-            ShowNotice($"Slow link: you may be too far from {t.Peer}",
+            ShowNotice($"{SlowLink} you may be too far from {t.Peer}",
                 "Move the devices closer." + (hotspot ? " (On the phone's hotspot, Wi-Fi 6 can slow it down too: set the hotspot to Wi-Fi 5.)" : ""), 12000);
         }
     }
@@ -952,6 +971,15 @@ public sealed partial class MainWindow : Window
             b.IterationBehavior = Microsoft.UI.Composition.AnimationIterationBehavior.Forever;
             dot.StartAnimation("Scale", b);
         });
+    }
+
+    private const string SlowLink = "Slow link:";
+    private bool HideSlowNotice()
+    {
+        if (NoticeCard.Visibility != Visibility.Visible || !NoticeTitle.Text.StartsWith(SlowLink)) return false;
+        _noticeAuto?.Stop();
+        HideNotice();
+        return true;
     }
 
     private void HideNotice()
@@ -1237,7 +1265,8 @@ public sealed partial class MainWindow : Window
                 : !_s.TrustedOnly || _everyone ? null
                 : _trustedDevices.Length == 0 ? "You have no trusted devices yet: pick Always accept when one sends to you."
                 : "Only your trusted devices. Phones on Quick Share can't see this PC."));
-            SheetBody.Children.Add(Setting("Connection", new ModePicker(_s.Mode, m => { _s.Mode = m; SaveSettings(); _core.SetMode(m); }),
+            SheetBody.Children.Add(Setting("Connection", new ModePicker(_s.Mode, m => { _s.Mode = m; SaveSettings(); _core.SetMode(m); },
+                    Toggle("Compression", _s.Compress, v => { _s.Compress = v; SaveSettings(); _core.SetCompress(v); })),
                 "If the other device is set differently, the safer one is used."));
             var folder = Pill("Change…", false, () => _ = PickFolder());
             SheetBody.Children.Add(Setting("Save to", folder, _s.Folder));
@@ -1399,7 +1428,7 @@ public sealed partial class MainWindow : Window
         return new Border { Child = row, BorderThickness = new Thickness(1), BorderBrush = Brush(D.Grey2), CornerRadius = new CornerRadius(16), Padding = new Thickness(2), HorizontalAlignment = HorizontalAlignment.Left };
     }
 
-    private FrameworkElement Toggle(string name, bool on, Action<bool> set)
+    private Button Toggle(string name, bool on, Action<bool> set)
     {
         var thumb = new Border { Width = 14, Height = 14, CornerRadius = new CornerRadius(7), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(3, 0, 0, 0) };
         var track = new Border { Width = 34, Height = 20, CornerRadius = new CornerRadius(10), Child = thumb };
@@ -1588,11 +1617,12 @@ public sealed partial class MainWindow : Window
     /// F8: Bluetooth stops taking connections (phone gets page timeouts) while our advert is still
     /// visible. Turning the radio off and on clears it. Drift's own Bluetooth service is stopped
     /// first and brought back after, so it re-registers on the fresh radio.
-    private async Task ResetBluetooth(Button b)
+    private async Task ResetBluetooth(Button? b = null)
     {
         if (_btResetting) return;
         _btResetting = true;
-        b.Content = "Restarting…"; b.IsEnabled = false;
+        if (b != null) { b.Content = "Restarting…"; b.IsEnabled = false; }
+        else ShowNotice("Restarting Bluetooth", "This takes a few seconds.");
         var wasVisible = _everyone || _s.TrustedOnly;
         try
         {
@@ -1608,11 +1638,13 @@ public sealed partial class MainWindow : Window
             await Task.Delay(1500);
             await radio.SetStateAsync(Windows.Devices.Radios.RadioState.On);
             await Task.Delay(2000); // let the stack come back before we advertise again
+            if (b == null) ShowNotice("Bluetooth is back", null, 4000);
         }
         catch { ShowNotice("Couldn't restart Bluetooth", "Turn it off and on in Quick Settings instead.", 6000); }
         finally
         {
             if (wasVisible) ApplyVisibility();
+            if (_route == Route.Devices) { _core.Scan(false); _core.Scan(true); } // still looking: with ears this time
             _btResetting = false;
             if (_route == Route.Settings) { _sheetSig = ""; RenderSheet(); }
         }
@@ -1864,14 +1896,6 @@ public sealed partial class MainWindow : Window
         StageCanvas.Opacity = Sp.Clamp(_m.Dim.X); // the stage recedes behind Activity and Settings
         StageCanvas.Invalidate();
 
-        // crisp overlays shared by every look
-        var showPct = _s.Look != "field" && _m.Ring.X > 0.01;
-        var p = Sp.Clamp(_m.P.X);
-        Pct.Opacity = showPct ? Sp.Clamp(1 - (p - 0.3) * 3.2) * Sp.Clamp(_m.Ring.X) : 0;
-        Pct.Text = $"{Math.Floor(p * 100)}%";
-        Pct.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
-        Canvas.SetLeft(Pct, _m.Cx - Pct.DesiredSize.Width / 2);
-        Canvas.SetTop(Pct, _m.Cy - Pct.DesiredSize.Height / 2);
         Peer.Opacity = 0; // drawn with the stage (OnDraw), so it moves with its drop in the same frame
         foreach (var n in _m.Nodes)
             if (n.Tag is Button b)
@@ -1902,18 +1926,28 @@ public sealed partial class MainWindow : Window
         }
         Meta.Text = _route switch
         {
-            Route.Transfer when f != null => $"{(_s.Details ? LinkDetail(f, live: true) : LinkName(f))} · {Rate(f.Bps)}".ToUpperInvariant(),
             Route.Done when f != null && _s.Details && f.Medium != "bluetooth" => LinkDetail(f).ToUpperInvariant(),
             Route.Home => _everyone ? (_s.AlwaysVisible ? "VISIBLE" : $"VISIBLE {Clock(_visLeft)}") : _s.TrustedOnly ? "TRUSTED ONLY" : "HIDDEN",
             Route.Waiting or Route.Request when f?.Pin != null => $"CODE {f.Pin}",
             _ => "",
         };
 
+        _steady += dt;
+        if (_steady > 0.5)
+        {
+            _steady = 0;
+            foreach (var t in _transfers) if (t.State == TState.Xfer) t.Steady.Tick(t.Bps, t.Size - t.Done, t.Medium);
+        }
         _tick += dt;
         if (_tick > 0.125)
         {
             _tick = 0;
-            if (_route == Route.Transfer && f != null) Subline.Text = XferLine(f);
+            if (_route == Route.Transfer && f != null)
+            {
+                Subline.Text = XferLine(f);
+                if (Numbers.Visibility == Visibility.Collapsed && f.State == TState.Xfer) RenderFooter(false);
+                Numbers.Show(f.P, f.Steady);
+            }
             if (_route == Route.Home) RenderFooter(false);
             if (_route == Route.Activity) { RenderSheet(); RenderFooter(false); }
             RenderDock();
@@ -1929,7 +1963,8 @@ public sealed partial class MainWindow : Window
         DrawPeerName(args.DrawingSession);
     }
 
-    private Microsoft.Graphics.Canvas.Text.CanvasTextFormat? _peerFormat;
+    private Microsoft.Graphics.Canvas.Text.CanvasTextFormat? _peerFormat, _linkFormat;
+    private (Transfer? of, string now, string before, double at) _link;
     /// The phone's name, right of its drop and centred on it. Drawn in the stage's own pass (sub-pixel,
     /// same frame as the drop), so it rides the Ink drop's bob instead of stepping beside it.
     private void DrawPeerName(Microsoft.Graphics.Canvas.CanvasDrawingSession ds)
@@ -1941,12 +1976,30 @@ public sealed partial class MainWindow : Window
             FontFamily = Stage.Fonts.Win2DGeist, FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.Medium,
             VerticalAlignment = Microsoft.Graphics.Canvas.Text.CanvasVerticalAlignment.Center,
             WordWrapping = Microsoft.Graphics.Canvas.Text.CanvasWordWrapping.NoWrap,
+            TrimmingGranularity = Microsoft.Graphics.Canvas.Text.CanvasTextTrimmingGranularity.Character,
+            TrimmingSign = Microsoft.Graphics.Canvas.Text.CanvasTrimmingSign.Ellipsis,
         };
         var bob = _s.Look == "ink" && !_m.Reduced ? 2.2 * Math.Sin(_m.T * 1.3 + 0.4) : 0;
         var y = _m.PeerY.X + bob;
-        var col = Windows.UI.Color.FromArgb((byte)(255 * a), D.Grey1.R, D.Grey1.G, D.Grey1.B);
-        try { ds.DrawText(_m.PeerName, new Windows.Foundation.Rect(_m.Cx + 22, y - 10, 200, 20), col, _peerFormat); }
-        catch (ArgumentException) { Stage.Fonts.Win2DFallback(); _peerFormat = null; }
+        var moving = _route == Route.Transfer && _focus is { State: TState.Xfer } t ? t : null;
+        static Windows.UI.Color Fade(Windows.UI.Color c, double a) => Windows.UI.Color.FromArgb((byte)(255 * a), c.R, c.G, c.B);
+        var (x, w) = (_m.Cx + 22, _m.W - _m.Cx - 34);
+        try
+        {
+            if (moving == null) { ds.DrawText(_m.PeerName, new Windows.Foundation.Rect(x, y - 10, w, 20), Fade(D.Grey1, a), _peerFormat); return; }
+            // how it travels goes under the name, and changes while you watch (Wi-Fi, then the direct link)
+            _linkFormat ??= new Microsoft.Graphics.Canvas.Text.CanvasTextFormat
+            {
+                FontFamily = _peerFormat.FontFamily, FontSize = 12, VerticalAlignment = _peerFormat.VerticalAlignment, WordWrapping = _peerFormat.WordWrapping,
+            };
+            var link = _s.Details ? LinkDetail(moving, live: true) : LinkName(moving);
+            if (link != _link.now || _link.of != moving) _link = (moving, link, _link.of == moving ? _link.now : "", _m.T);
+            var k = _m.Reduced ? 1 : Sp.Clamp((_m.T - _link.at) / 0.25);
+            ds.DrawText(_m.PeerName, new Windows.Foundation.Rect(x, y - 18, w, 20), Fade(D.Fg, a), _peerFormat);
+            ds.DrawText(link, new Windows.Foundation.Rect(x, y - 2, w, 20), Fade(D.Grey1, a * k), _linkFormat);
+            if (k < 1 && _link.before != "") ds.DrawText(_link.before, new Windows.Foundation.Rect(x, y - 2, w, 20), Fade(D.Grey1, a * (1 - k)), _linkFormat);
+        }
+        catch (ArgumentException) { Stage.Fonts.Win2DFallback(); _peerFormat = _linkFormat = null; }
     }
 
     // =========================================================================== chrome

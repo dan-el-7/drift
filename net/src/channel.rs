@@ -147,6 +147,8 @@ pub struct Writer(mpsc::UnboundedSender<WriteCmd>, mpsc::UnboundedSender<WriteCm
 struct Handovers {
     ours: u32,
     theirs: u32,
+    /// Between our LAST_WRITE and the peer's SAFE_TO_CLOSE: what we send waits in the queue.
+    paused: bool,
 }
 
 impl Writer {
@@ -195,10 +197,16 @@ impl Writer {
     }
     /// Start queueing normal frames; `next` (encrypted or plaintext) takes over on resume.
     fn pause_for(&self, next: BoxWrite, encrypted: bool) {
+        self.2.lock().unwrap().paused = true;
         let _ = self.0.send(WriteCmd::Pause(next, encrypted));
     }
     pub fn resume(&self) {
         let _ = self.0.send(WriteCmd::Resume);
+        self.2.lock().unwrap().paused = false;
+    }
+    /// Moving to a new link: ending the connection now would lose what's queued.
+    pub fn mid_handover(&self) -> bool {
+        self.2.lock().unwrap().paused
     }
 }
 

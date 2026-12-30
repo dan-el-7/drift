@@ -28,6 +28,8 @@ pub struct Health {
     /// Failures in a row before the hosted rungs are benched.
     threshold: u32,
     cooldown: Duration,
+    /// The shared network didn't connect the two (campus Wi-Fi keeps devices apart): don't try it first until then.
+    lan_apart: Mutex<Option<Instant>>,
 }
 
 impl Default for Health {
@@ -38,7 +40,7 @@ impl Default for Health {
 
 impl Health {
     pub fn new(threshold: u32, cooldown: Duration) -> Self {
-        Self { inner: Mutex::new(Inner { consecutive_failures: 0, state: HostedState::Healthy }), threshold, cooldown }
+        Self { inner: Mutex::new(Inner { consecutive_failures: 0, state: HostedState::Healthy }), threshold, cooldown, lan_apart: Mutex::default() }
     }
 
     pub fn hosted_state_at(&self, now: Instant) -> HostedState {
@@ -50,6 +52,15 @@ impl Health {
             }
         }
         g.state
+    }
+
+    /// Worth trying the shared network before the direct link.
+    pub fn lan_first_ok(&self) -> bool {
+        self.lan_apart.lock().unwrap().is_none_or(|until| Instant::now() >= until)
+    }
+
+    pub fn record_lan_first(&self, worked: bool) {
+        *self.lan_apart.lock().unwrap() = (!worked).then(|| Instant::now() + self.cooldown);
     }
 
     pub fn hosted_ok(&self) -> bool {

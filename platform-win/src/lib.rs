@@ -68,6 +68,12 @@ impl Platform for WinPlatform {
         routes::remove_stale()
     }
 
+    fn drop_dead_links(&self) {
+        if WARM.lock().unwrap().1 == 0 {
+            close_warm_links();
+        }
+    }
+
     fn internet_gateway(&self) -> Option<std::net::Ipv4Addr> {
         routes::internet_gateway()
     }

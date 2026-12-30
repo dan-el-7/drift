@@ -151,7 +151,7 @@ pub fn local_identity_with(endpoint_id: [u8; 4], device_key: Option<Arc<drift_co
     let (name, os) = (None, OsType::Android);
     #[cfg(not(any(windows, target_os = "android")))]
     let (name, os) = (None, OsType::Linux);
-    LocalIdentity { endpoint_id, device_key, wifi_direct_device_name: name, os, mode: None }
+    LocalIdentity { endpoint_id, device_key, wifi_direct_device_name: name, os, mode: None, zip: None, sending: None }
 }
 
 /// What this device advertises itself as.
@@ -197,6 +197,8 @@ fn spawn_share<S>(
         let rcfg = ReceiveConfig {
             download_dir: cfg.download_dir.clone(),
             ladder,
+            bluetooth: bootstrap == Bootstrap::Bluetooth,
+            share: id,
             health: health.clone(),
             timeouts: drift_net::Timeouts::default(),
             stall_timeout: std::time::Duration::from_secs(6),

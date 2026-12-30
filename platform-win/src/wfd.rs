@@ -31,6 +31,22 @@ impl Drop for ClientLink {
     }
 }
 
+/// Times in a row a pairing Windows says it has couldn't be opened. Almost always the phone just wasn't
+/// seen yet, or Bluetooth had the radio; pairing again asks on the phone, so only after several.
+static UNOPENED: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// True: this pairing looks really dead, drop it and pair again.
+fn looks_dead(device_name: &str) -> bool {
+    let mut v = UNOPENED.lock().unwrap();
+    let i = v.iter().position(|(n, _)| n == device_name).unwrap_or_else(|| { v.push((device_name.into(), 0)); v.len() - 1 });
+    v[i].1 += 1;
+    let dead = v[i].1 >= 4;
+    if dead {
+        v[i].1 = 0;
+    }
+    dead
+}
+
 /// Find the phone's P2P device by `device_name`, pair using `pin` (ProvidePin,
 /// low GO intent, invitation procedure — as google/nearby's Windows GC does),
 /// then open the connection.
@@ -57,6 +73,7 @@ pub async fn join_group(device_name: &str, pin: &str, timeout: Duration) -> Resu
             match open_known_racing(&id, Duration::from_secs(25)).await {
                 Ok((link, how)) => {
                     mark(&format!("reconnected by known id ({how})"));
+                    UNOPENED.lock().unwrap().retain(|(n, _)| n != device_name);
                     return Ok(link);
                 }
                 Err(e) => mark(&format!("known id failed: {e:#}")),
@@ -156,8 +173,11 @@ pub async fn join_group(device_name: &str, pin: &str, timeout: Duration) -> Resu
         tracing::info!("[wfd] already paired with {:?}, trying to connect without re-pairing", info.Name()?);
         match tokio::time::timeout(Duration::from_secs(12), open_device(&id)).await {
             Ok(Ok(link)) => return Ok(link),
-            Ok(Err(e)) => tracing::info!("[wfd] reuse failed: {e:#}; re-pairing"),
-            Err(_) => tracing::info!("[wfd] reuse timed out; re-pairing"),
+            Ok(Err(e)) => tracing::info!("[wfd] reuse failed: {e:#}"),
+            Err(_) => tracing::info!("[wfd] reuse timed out"),
+        }
+        if !looks_dead(device_name) {
+            bail!("paired, but it can't be opened right now");
         }
         let r = info.Pairing()?.UnpairAsync()?.await?;
         tracing::info!("[wfd] unpaired stale pairing: {:?}", r.Status()?);
@@ -208,7 +228,7 @@ pub async fn join_group(device_name: &str, pin: &str, timeout: Duration) -> Resu
                 return Ok(link);
             }
             // Windows says "already paired" for a pairing it can't open: drop it and pair once more
-            Err(e) if status == DevicePairingResultStatus::AlreadyPaired && attempt == 0 => {
+            Err(e) if status == DevicePairingResultStatus::AlreadyPaired && attempt == 0 && looks_dead(device_name) => {
                 tracing::info!("[wfd] already paired but can't open it ({e:#}); unpairing and pairing again");
                 let _ = info.Pairing()?.UnpairAsync()?.await;
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -219,7 +239,8 @@ pub async fn join_group(device_name: &str, pin: &str, timeout: Duration) -> Resu
     bail!("Wi-Fi Direct pairing failed")
 }
 
-/// Open a known device, racing a fresh open against Windows' scan: a watcher on that endpoint
+/// Open a known device. It only works once Windows has noticed the phone (2-36 s; asking for a scan with
+/// WlanScan changed nothing, and needs location permission). So a watcher on that endpoint
 /// reports when it is present (Added/Updated with System.Devices.Aep.IsPresent), and each time it
 /// does, another FromIdAsync starts. Returns the link and which try won.
 async fn open_known_racing(id: &HSTRING, limit: Duration) -> Result<(ClientLink, String)> {
@@ -269,16 +290,12 @@ async fn open_known_racing(id: &HSTRING, limit: Duration) -> Result<(ClientLink,
     // The Drift phone also *invites* us (P2p.invite): Windows hands that to a connection listener as
     // ConnectionRequested, and the device it names is present right then, so open it at once.
     let listener = windows::Devices::WiFiDirect::WiFiDirectConnectionListener::new()?;
-    let t3 = tx.clone();
-    let (itx, mut irx) = tokio::sync::mpsc::unbounded_channel::<HSTRING>();
+    let (itx, mut irx) = tokio::sync::mpsc::unbounded_channel::<windows::Devices::WiFiDirect::WiFiDirectConnectionRequest>();
     listener.ConnectionRequested(&TypedEventHandler::new(
         move |_: windows::core::Ref<windows::Devices::WiFiDirect::WiFiDirectConnectionListener>,
               args: windows::core::Ref<windows::Devices::WiFiDirect::WiFiDirectConnectionRequestedEventArgs>| {
             if let Some(a) = args.as_ref() {
-                let info = a.GetConnectionRequest()?.DeviceInformation()?;
-                tracing::info!("[wfd] invitation from {:?}", info.Name()?.to_string());
-                let _ = itx.send(info.Id()?);
-                let _ = t3.send(());
+                let _ = itx.send(a.GetConnectionRequest()?);
             }
             Ok(())
         },
@@ -288,57 +305,42 @@ async fn open_known_racing(id: &HSTRING, limit: Duration) -> Result<(ClientLink,
     let stop = scopeguard_stop(watcher);
 
     let started = std::time::Instant::now();
-    let mut tries: tokio::task::JoinSet<(u32, Result<ClientLink>)> = tokio::task::JoinSet::new();
-    let mut n = 1u32;
-    let first = id.clone();
-    tries.spawn(async move { (1, open_device(&first).await) });
-    let deadline = tokio::time::sleep(limit);
-    tokio::pin!(deadline);
+    let deadline = started + limit;
+    // One open at a time: several at once make each other fail on the spot. A failed one is followed by
+    // another; being seen, or invited, restarts it, because an open begun before that rarely notices.
+    // The invitation only says the phone is here: opening the link through it took 7-17 s or failed, a
+    // plain open about 1 s. It's kept until we're in, because dropping it turns the phone down.
     let mut last_err = anyhow::anyhow!("not found");
-    let mut seen = false;
-    loop {
-        tokio::select! {
-            Some(inv) = irx.recv() => {
-                n += 1;
-                let k = n;
-                tracing::info!("[wfd] invited after {:?}; opening the inviter", started.elapsed());
-                tries.spawn(async move { (k, open_device(&inv).await) });
-                let (k2, again) = (n + 1, id.clone());
-                n += 1;
-                tries.spawn(async move { (k2, open_device(&again).await) });
+    let (mut seen, mut n) = (false, 0u32);
+    let mut _invitation = None;
+    while std::time::Instant::now() < deadline {
+        n += 1;
+        let t = std::time::Instant::now();
+        let result = tokio::select! {
+            r = open_device(id) => Some(r),
+            Some(req) = irx.recv(), if !seen => {
+                tracing::info!("[wfd] invited after {:?}", started.elapsed());
+                (_invitation, seen) = (Some(req), true);
+                None
             }
             Some(()) = rx.recv(), if !seen => {
-                // present: one more try (the scan keeps reporting; one extra open is enough)
+                tracing::info!("[wfd] phone seen by the scan after {:?}", started.elapsed());
                 seen = true;
-                n += 1;
-                let (k, again) = (n, id.clone());
-                tracing::info!("[wfd] phone seen by the scan after {:?}; opening again", started.elapsed());
-                tries.spawn(async move { (k, open_device(&again).await) });
+                None
             }
-            Some(done) = tries.join_next() => {
-                match done {
-                    Ok((k, Ok(link))) => {
-                        drop(stop);
-                        return Ok((link, format!("try {k} of {n}, {:.1} s", started.elapsed().as_secs_f32())));
-                    }
-                    Ok((k, Err(e))) => {
-                        tracing::info!("[wfd] open try {k} failed after {:?}: {e:#}", started.elapsed());
-                        last_err = e;
-                        if tries.is_empty() && seen {
-                            // the scan saw it and the open still failed: give up on the known id
-                            break;
-                        }
-                        if tries.is_empty() {
-                            // nothing running: try again (the scan may still report it)
-                            n += 1;
-                            let (k2, again) = (n, id.clone());
-                            tries.spawn(async move { (k2, open_device(&again).await) });
-                        }
-                    }
-                    Err(e) => last_err = anyhow::anyhow!("open task: {e}"),
-                }
+            _ = tokio::time::sleep_until(deadline.into()) => None,
+        };
+        match result {
+            Some(Ok(link)) => {
+                drop(stop);
+                return Ok((link, format!("try {n}, {:.1} s", started.elapsed().as_secs_f32())));
             }
-            _ = &mut deadline => break,
+            Some(Err(e)) => {
+                tracing::info!("[wfd] open try {n} failed after {:?}: {e:#}", t.elapsed());
+                last_err = e;
+                tokio::time::sleep(Duration::from_millis(400)).await; // a moment for the radio
+            }
+            None => {}
         }
     }
     drop(stop);
@@ -363,9 +365,9 @@ fn ids_file() -> Option<std::path::PathBuf> {
 }
 
 /// Cancels a WinRT operation when dropped (a no-op once it has finished).
-struct CancelOnDrop(windows_future::IAsyncOperation<windows::Devices::Enumeration::DevicePairingResult>);
+struct CancelOnDrop<T: windows::core::RuntimeType + 'static>(windows_future::IAsyncOperation<T>);
 
-impl Drop for CancelOnDrop {
+impl<T: windows::core::RuntimeType + 'static> Drop for CancelOnDrop<T> {
     fn drop(&mut self) {
         if self.0.Status().is_ok_and(|s| s == windows_future::AsyncStatus::Started) {
             let _ = self.0.Cancel();
@@ -379,6 +381,7 @@ fn known_id(name: &str) -> Option<HSTRING> {
 }
 
 fn remember_id(name: &str, id: &HSTRING) {
+    UNOPENED.lock().unwrap().retain(|(n, _)| n != name);
     let Some(path) = ids_file() else { return };
     let old = std::fs::read_to_string(&path).unwrap_or_default();
     let mut lines: Vec<String> = old.lines().filter(|l| !l.split_once('\t').is_some_and(|(n, _)| n.eq_ignore_ascii_case(name))).map(String::from).collect();
@@ -392,7 +395,9 @@ fn remember_id(name: &str, id: &HSTRING) {
 async fn open_device(id: &HSTRING) -> Result<ClientLink> {
     use windows::Devices::WiFiDirect::WiFiDirectDevice;
     let t = std::time::Instant::now();
-    let device = WiFiDirectDevice::FromIdAsync(id)?.await.context("WiFiDirectDevice::FromIdAsync")?;
+    let op = WiFiDirectDevice::FromIdAsync(id)?;
+    let _cancel = CancelOnDrop(op.clone());
+    let device = op.await.context("WiFiDirectDevice::FromIdAsync")?;
     tracing::info!("[wfd] FromIdAsync took {:.2}s", t.elapsed().as_secs_f32());
     let pairs = device.GetConnectionEndpointPairs()?;
     if pairs.Size()? == 0 {

@@ -15,6 +15,8 @@ use drift_core::ukey2::Role;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::resume::{self, Interrupted, Kept};
+use drift_core::resume::Have;
 use crate::channel::{self, BoxRead, spawn_reader, spawn_writer};
 use crate::handshake::{Connected, LocalIdentity};
 use crate::health::Health;
@@ -28,6 +30,10 @@ pub struct ReceiveConfig {
     pub ladder: Vec<Rung>,
     /// See `channel::spawn_reader` (coex workaround when bootstrapped over Bluetooth).
     pub hold_after_switch: Option<Duration>,
+    /// The app's number for this share.
+    pub share: u64,
+    /// The share came in over Bluetooth.
+    pub bluetooth: bool,
     /// Shared across connections (failure catalogue F6).
     pub health: Arc<Health>,
     pub timeouts: Timeouts,
@@ -73,6 +79,11 @@ pub enum ReceiveEvent {
     Completed,
     Declined,
     Cancelled,
+    /// This continues the share the app knows by this number, whose link had died: no question to ask.
+    Resumed { share: u64, received: u64, total: u64 },
+    /// The link died with files still to come. They're kept for `resume::KEEP` in case the sender returns.
+    /// The number is the one the app knows the share by.
+    Interrupted { share: u64 },
     /// The mode both sides follow in this share.
     Mode(crate::mode::Mode),
     /// F4: the upgraded link stopped carrying data. The partial file is kept;
@@ -124,7 +135,7 @@ fn sanitize_kept(name: &str) -> String {
 
 /// The receive ladder for this peer: for a Drift peer, the phone-hosted Wi-Fi Direct link, then LAN,
 /// then whatever else the configured ladder has.
-pub(crate) fn drift_ladder(configured: &[Rung], peer: Option<&drift_core::endpoint::EndpointInfo>, single_hop: bool) -> Vec<Rung> {
+pub(crate) fn drift_ladder(configured: &[Rung], peer: Option<&drift_core::endpoint::EndpointInfo>, single_hop: bool, step: bool) -> Vec<Rung> {
     let Some(info) = peer.filter(|i| i.drift_version().is_some()) else { return configured.to_vec() };
     // The phone's Wi-Fi Direct group first, then LAN hosted by the phone (fails silently where the
     // network keeps devices apart), then the rest. The phone hosts both: it can take inbound
@@ -139,7 +150,10 @@ pub(crate) fn drift_ladder(configured: &[Rung], peer: Option<&drift_core::endpoi
     } else {
         (configured.contains(&Rung::Lan).then_some(Rung::Lan), None)
     };
-    let mut front: Vec<Rung> = if single_hop { lan_first.into_iter().chain(direct).collect() } else { direct.into_iter().chain(lan_first).collect() };
+    // From Bluetooth, the network is a step towards the direct link: it's there in a moment and carries
+    // data while Windows takes its 5-25 s to find the phone. (Keeping it quiet meanwhile didn't help: 12 s
+    // against 13 s to join, NOTES.md.)
+    let mut front: Vec<Rung> = if single_hop || step { lan_first.into_iter().chain(direct).collect() } else { direct.into_iter().chain(lan_first).collect() };
     // No prompts between Drift devices: the hotspot rungs make the phone ask before it joins a network
     // (Android's sheet). If Wi-Fi Direct and LAN both fail, the share stays on Bluetooth.
     let rest: Vec<Rung> = configured
@@ -148,6 +162,9 @@ pub(crate) fn drift_ladder(configured: &[Rung], peer: Option<&drift_core::endpoi
         .filter(|r| !front.contains(r) && !matches!(r, Rung::PcHostedHotspot | Rung::PeerHostedHotspot))
         .collect();
     front.extend(rest);
+    if step && let Some(lan) = lan_first {
+        front.push(lan); // it failed as the first step, and so did the direct link: once more before Bluetooth
+    }
     front
 }
 
@@ -233,7 +250,12 @@ pub async fn run(
     }
     // On a LAN start the file is already moving (the sender doesn't hold on LAN), so Wi-Fi Direct is
     // tried alongside and takes over mid-share when it comes up; if it fails, the share stays on LAN.
-    let ladder = drift_ladder(&cfg.ladder, peer.info.as_ref(), single_hop);
+    let step = cfg.bluetooth
+        && !single_hop
+        && peer.info.as_ref().and_then(|i| i.drift_version()).is_some_and(|v| v >= 3)
+        && cfg.health.lan_first_ok();
+    let ladder = drift_ladder(&cfg.ladder, peer.info.as_ref(), single_hop, step);
+    let direct_follows = !single_hop && ladder.iter().any(|r| !r.is_lan());
     let our_mode = local.mode.unwrap_or_else(crate::mode::ours);
     let allow = |m: Mode, l: &[Rung]| -> Vec<Rung> { l.iter().copied().filter(|r| m != Mode::WifiOnly || r.is_lan()).collect() };
     // A Drift sender that says hello tells its mode first (a round trip): nothing is set up before that,
@@ -253,6 +275,10 @@ pub async fn run(
         );
     upgrader.set_peer_drift(peer.info.as_ref().and_then(|i| i.drift_version()).is_some());
     upgrader.set_single_hop(single_hop);
+    upgrader.set_lan_first(step);
+    if direct_follows {
+        upgrader.keep_trying();
+    }
     // Upgrade early: non-disruptive rungs start now, in parallel with the accept prompt.
     upgrader.advance();
 
@@ -262,10 +288,19 @@ pub async fn run(
         session.set_trust(k.clone(), conn_auth, peer_drift);
     }
     if peer_drift {
-        session.set_drift(our_mode);
+        session.set_drift(our_mode, local.zip.unwrap_or_else(crate::compress::ours));
+        session.set_direct_follows(direct_follows);
+        session.set_resumes();
     }
     let mut order: Vec<i64> = vec![]; // payload ids, as announced
     let mut tops = HashMap::new();
+    // for continuing this share on another connection
+    let mut share = cfg.share;
+    let mut secret = conn_keys.resume_secret();
+    let mut announced: Vec<drift_core::sharing::IncomingFile> = vec![];
+    let mut has_texts = false;
+    let mut kept: HashMap<i64, Kept> = HashMap::new();
+    let mut taken_over: Option<Arc<tokio::sync::Notify>> = None;
     let mut reorder = crate::dual::Reorder::default();
     let mut side: Option<Side> = None;
     let (side_tx, mut side_rx) = mpsc::unbounded_channel::<Result<(BoxRead, drift_core::secure::Opener)>>();
@@ -360,7 +395,7 @@ pub async fn run(
                     }
                     let limit = match upgrader.active {
                         // shared Wi-Fi can be weak and pause for longer than a direct link that works
-                        Some(Rung::Lan | Rung::PeerHostedLan) => cfg.stall_timeout * 3,
+                        Some(Rung::Lan | Rung::PeerHostedLan) => cfg.stall_timeout * if upgrader.busy() { 6 } else { 3 },
                         Some(_) => cfg.stall_timeout,
                         None => cfg.stall_timeout * 4,
                     };
@@ -371,11 +406,13 @@ pub async fn run(
                         let medium = upgrader.active.map(Medium::Upgraded).unwrap_or(Medium::Bootstrap);
                         tracing::warn!(?medium, after = ?last_data.elapsed(), "link stalled");
                         upgrader.on_stall();
-                        let _ = events.send(ReceiveEvent::Stalled { medium, after: last_data.elapsed() });
-                        // Keep the .part file for resume (don't delete it below), with everything that
-                        // arrived: the writer still buffers up to 1 MiB.
-                        for (_, mut of) in open.drain() {
-                            let _ = of.file.flush().await;
+                        if session.drift().share().is_none() || has_texts {
+                            let _ = events.send(ReceiveEvent::Stalled { medium, after: last_data.elapsed() });
+                            // Keep the .part file (don't delete it below), with everything that
+                            // arrived: the writer still buffers up to 1 MiB.
+                            for (_, mut of) in open.drain() {
+                                let _ = of.file.flush().await;
+                            }
                         }
                         return Err(anyhow!("link stalled"));
                     }
@@ -387,6 +424,8 @@ pub async fn run(
                     if let Some(rung) = upgrader.on_event(ev) {
                         let medium = if single_hop && matches!(rung, Rung::Lan | Rung::PeerHostedLan) { Medium::SameHotspot } else { Medium::Upgraded(rung) };
                         let _ = events.send(ReceiveEvent::MediumChanged { medium, setup });
+                        // a new link gets its full time: the old one may have been slow, or waiting for this
+                        last_data = Instant::now();
                     }
                     vec![]
                 }
@@ -394,6 +433,9 @@ pub async fn run(
                     tracing::info!("cancelled on the PC");
                     decision = None;
                     session.cancel_local()
+                }
+                _ = async { taken_over.as_ref().unwrap().notified().await }, if taken_over.is_some() => {
+                    return Err(anyhow!("the sender moved to another connection"));
                 }
                 d = async { decision.as_mut().unwrap().await }, if decision.is_some() => {
                     decision = None;
@@ -406,6 +448,9 @@ pub async fn run(
                 }
             };
 
+            if taken_over.is_none() && session.state() == State::Receiving && let Some((id, _)) = session.drift().share() {
+                taken_over = Some(resume::running(*id, secret));
+            }
             if awaiting_hello && session.drift().greeted() {
                 awaiting_hello = false;
                 let mode = session.drift().agreed(our_mode);
@@ -431,17 +476,53 @@ pub async fn run(
                 }
             }
 
-            for a in actions {
+            // (some actions bring more)
+            let mut more: std::collections::VecDeque<Action> = actions.into();
+            while let Some(a) = more.pop_front() {
                 match a {
                     Action::Send(f) => writer.send(f),
                     Action::Event(Event::Introduction { files, texts }) => {
+                        (announced, has_texts) = (files.clone(), !texts.is_empty());
+                        // back after its link died? Then carry on: the user said yes to it already
+                        if let Some((id, proof)) = session.drift().share().filter(|(_, p)| !p.is_empty() && !has_texts) {
+                            resume::take_over(id, &conn_auth, proof).await;
+                        }
+                        let back = session.drift().share().filter(|(_, proof)| !proof.is_empty()).and_then(|(id, proof)| {
+                            Some((*id, resume::take(id, &conn_auth, proof, session.peer_key(), &files)?))
+                        });
                         total = files.iter().map(|f| f.size.max(0) as u64).sum::<u64>() + texts.iter().map(|t| t.size.max(0) as u64).sum::<u64>();
                         order = files.iter().map(|f| f.payload_id).collect();
+                        if back.as_ref().is_some_and(|(_, i)| i.given_up) {
+                            more.extend(session.reject());
+                            continue;
+                        }
+                        if let Some((id, mut i)) = back {
+                            let have = i.have();
+                            received = have.iter().zip(&files).map(|(h, f)| match h { Have::Saved => f.size.max(0) as u64, Have::Bytes(n) => *n }).sum();
+                            window.1 = received;
+                            tracing::info!(share = i.share, received, total, "continuing a share whose link died");
+                            (share, secret, tops) = (i.share, i.secret, i.tops);
+                            kept = order.iter().copied().zip(i.kept).collect();
+                            let _ = events.send(ReceiveEvent::Resumed { share, received, total });
+                            upgrader.allow_disruptive();
+                            let proof = drift_core::resume::proof(&secret, drift_core::resume::RECEIVER, &id, &conn_auth);
+                            let have: Vec<(i64, Have)> = order.iter().copied().zip(have).collect();
+                            more.extend(session.resume(&have, proof));
+                            continue;
+                        }
                         let (tx, rx) = oneshot::channel();
                         decision = Some(rx);
                         let _ = events.send(ReceiveEvent::Request { peer: peer.name(), pin: pin.clone(), files, texts, drift: peer_drift, peer_key: session.peer_key().cloned(), decision: tx });
                     }
                     Action::FileOpen(f) => {
+                        if let Some(Kept::Part { part, dest, bytes }) = kept.remove(&f.payload_id) {
+                            use tokio::io::AsyncSeekExt;
+                            let mut file = tokio::fs::OpenOptions::new().write(true).open(&part).await.with_context(|| format!("reopen {}", part.display()))?;
+                            file.set_len(bytes).await?;
+                            file.seek(std::io::SeekFrom::Start(bytes)).await?;
+                            open.insert(f.payload_id, OpenFile { part, dest, file: tokio::io::BufWriter::with_capacity(1 << 20, file), bytes, started: Instant::now() });
+                            continue;
+                        }
                         let dir = folder_for(&cfg.download_dir, f.parent.as_deref(), &mut tops);
                         tokio::fs::create_dir_all(&dir).await?;
                         let name = if f.parent.is_some() { sanitize_kept(&f.name) } else { sanitize(&f.name) };
@@ -467,6 +548,7 @@ pub async fn run(
                             drop(of.file);
                             tokio::fs::rename(&of.part, &of.dest).await?;
                             mark_of_the_web(&of.dest).await;
+                            kept.insert(payload_id, Kept::Saved);
                             let _ = events.send(ReceiveEvent::FileSaved { path: of.dest, bytes: of.bytes, index: order.iter().position(|i| *i == payload_id).unwrap_or(0) });
                             for a in session.file_saved(payload_id) {
                                 if let Action::Send(f) = a {
@@ -508,6 +590,16 @@ pub async fn run(
                         }
                         // The phone shows "sent" once the receiver disconnects.
                         writer.send(payload::disconnection());
+                        // The last bytes can land while we're moving to a new link. "Saved" and the goodbye
+                        // are queued for that one: finish the move, or the sender never hears them.
+                        let until = tokio::time::Instant::now() + Duration::from_secs(3);
+                        while writer.mid_handover() {
+                            let Ok(Some(Ok(f))) = tokio::time::timeout_at(until, frames.recv()).await else { break };
+                            let event = f.v1.as_ref().and_then(|v| v.bandwidth_upgrade_negotiation.as_ref()).and_then(|b| b.event_type);
+                            if let Some(e @ (BwuEvent::LastWriteToPriorChannel | BwuEvent::SafeToClosePriorChannel)) = event.and_then(|e| BwuEvent::try_from(e).ok()) {
+                                channel::on_peer_bwu_shutdown(&writer, e);
+                            }
+                        }
                         return Ok(());
                     }
                 }
@@ -518,10 +610,33 @@ pub async fn run(
 
     keepalive.abort();
     let was_joined = upgrader.active == Some(Rung::PhoneHosted);
-    // Abandoned partial files.
-    for (_, of) in open.drain() {
-        drop(of.file);
-        let _ = tokio::fs::remove_file(&of.part).await;
+    // The link died with files still to come (or right after the last one, before the sender could hear so):
+    // keep what's there for a while, in case the sender comes back.
+    let stop = taken_over;
+    let id = session.drift().share().map(|s| s.0).filter(|_| !has_texts && !announced.is_empty());
+    match (id, session.state()) {
+        (Some(id), state @ (State::Receiving | State::Done)) => {
+            for (payload, mut of) in open.drain() {
+                let whole = of.file.flush().await.is_ok();
+                kept.insert(payload, if whole { Kept::Part { part: of.part, dest: of.dest, bytes: of.bytes } } else { Kept::Nothing });
+            }
+            let files = Interrupted::describe(&announced);
+            let kept = order.iter().map(|p| kept.remove(p).unwrap_or(Kept::Nothing)).collect();
+            resume::keep(id, Interrupted { share, secret, peer: session.peer_key().cloned(), files, kept, tops, given_up: false });
+            if state == State::Receiving {
+                let _ = events.send(ReceiveEvent::Interrupted { share });
+            }
+        }
+        _ => {
+            // Abandoned partial files.
+            let parts = open.drain().map(|(_, of)| of.part).chain(kept.drain().filter_map(|(_, k)| match k { Kept::Part { part, .. } => Some(part), _ => None }));
+            for part in parts.collect::<Vec<_>>() {
+                let _ = tokio::fs::remove_file(&part).await;
+            }
+        }
+    }
+    if let Some(s) = &stop {
+        resume::ended(s); // kept by now: a waiting `take_over` goes on
     }
     drop(upgrader);
     drop(writer);

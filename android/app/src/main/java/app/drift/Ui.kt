@@ -22,6 +22,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -52,6 +53,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -86,6 +88,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -260,8 +264,9 @@ fun DriftUi() {
                     }
                     Spacer(Modifier.weight(1f))
                     StatusLine(r)
-                    Box(Modifier.clip(RoundedCornerShape(50)).clickable(onClickLabel = "Activity") { activity = true }.padding(horizontal = 8.dp, vertical = 10.dp)) { PulseIcon(p.g1) }
-                    T(if (settings) "Close" else "Settings", 13.sp, p.g1, modifier = Modifier.clip(RoundedCornerShape(50)).clickable { settings = !settings }.padding(8.dp))
+                    IconButton("Activity", { activity = true }, Modifier.offset(x = 10.dp)) { PulseIcon(p.g1) }
+                    // its circle reaches past the margin, so the gear itself lines up with it
+                    IconButton("Settings", { settings = true }, Modifier.offset(x = 6.dp)) { GearIcon(p.g1) }
                 }
                 Spacer(Modifier.fillMaxWidth().weight(1f).onGloballyPositioned { c ->
                     stageY = c.positionInRoot().y + c.size.height / 2f
@@ -341,19 +346,18 @@ private fun StageLabels(r: Route, m: StageModel, peerName: String?, base: Palett
             )
         }
 
-        // percentage inside the ring, fading as the ring swallows it (not on Field)
-        if (m.ring > 0.01f && Drift.look != Look.Field) {
-            val p = m.progress.coerceIn(0f, 1f)
-            val a = ((1 - (p - 0.3f) * 3.2f).coerceIn(0f, 1f)) * m.ring.coerceIn(0f, 1f)
-            if (a > 0.01f) Box(Modifier.at(0.dp, cy - 10.dp).width(maxWidth).height(20.dp).graphicsLayer { alpha = a }, contentAlignment = Alignment.Center) {
-                T("${kotlin.math.floor(p * 100).toInt()}%", 13.sp, base.fg, mono = true, tracking = 0.04.em)
-            }
-        }
         // the other device's name, right of its drop, riding Ink's bob
         if (m.peer > 0.01f && m.puff < 0.01f && !peerName.isNullOrEmpty()) {
             val bob = if (Drift.look == Look.Ink && !m.reduced) (2.2f * kotlin.math.sin(time * 1.3f + 0.4f)).dp else 0.dp
-            Box(Modifier.at(cx + 22.dp, cy - StageGeo.PEER.dp - 10.dp + bob).height(20.dp).graphicsLayer { alpha = m.peer.coerceIn(0f, 1f) }, contentAlignment = Alignment.CenterStart) {
-                T(peerName, 12.sp, base.g1, weight = 500, maxLines = 1)
+            val moving = (r as? Route.Xfer)?.t?.takeIf { it.state == TState.Xfer }
+            Box(Modifier.at(cx + 22.dp, cy - StageGeo.PEER.dp - 20.dp + bob).height(40.dp).widthIn(max = maxWidth - cx - 38.dp).graphicsLayer { alpha = m.peer.coerceIn(0f, 1f) }, contentAlignment = Alignment.CenterStart) {
+                Column {
+                    T(peerName, 12.sp, if (moving != null) base.fg else base.g1, weight = 500, maxLines = 1)
+                    // how it travels; changes while you watch (Wi-Fi, then the direct link)
+                    if (moving != null) androidx.compose.animation.Crossfade(
+                        if (Drift.linkDetails) linkDetail(moving.medium) else linkName(moving.medium), animationSpec = tween(250), label = "link",
+                    ) { T(it, 12.sp, base.g1, maxLines = 1) }
+                }
             }
         }
         // nearby devices: the label arrives once the drop has pinched off and settled; tap to send
@@ -540,6 +544,32 @@ private fun SendPill(files: () -> Unit, folder: () -> Unit) {
 
 /** The desktop's Activity icon: a pulse line. */
 @Composable
+private fun IconButton(name: String, onClick: () -> Unit, modifier: Modifier = Modifier, icon: @Composable () -> Unit) = Box(
+    modifier.size(width = 32.dp, height = 40.dp).clip(RoundedCornerShape(50))
+        .clickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = null, onClick = onClick)
+        .semantics { contentDescription = name },
+    contentAlignment = Alignment.Center,
+) { icon() }
+
+/** Settings: a small gear in the same line as [PulseIcon]. */
+@Composable
+private fun GearIcon(c: Color) = Canvas(Modifier.size(20.dp)) {
+    val u = size.width / 20f
+    val path = androidx.compose.ui.graphics.Path()
+    var first = true
+    for (i in 0 until 8) for ((r, turn) in listOf(6.2f to -0.27f, 8.3f to -0.17f, 8.3f to 0.17f, 6.2f to 0.27f)) {
+        val a = i * (PI / 4).toFloat() + turn
+        val x = (10f + r * kotlin.math.cos(a)) * u; val y = (10f + r * kotlin.math.sin(a)) * u
+        if (first) path.moveTo(x, y) else path.lineTo(x, y)
+        first = false
+    }
+    path.close()
+    val s = Stroke(1.4.dp.toPx(), join = androidx.compose.ui.graphics.StrokeJoin.Round)
+    drawPath(path, c, style = s)
+    drawCircle(c, 2.6f * u, Offset(10f * u, 10f * u), style = s)
+}
+
+@Composable
 private fun PulseIcon(c: Color) = Canvas(Modifier.size(width = 17.dp, height = 14.dp)) {
     val pts = listOf(0f to 0.5f, 0.25f to 0.5f, 0.42f to 0.05f, 0.58f to 0.95f, 0.75f to 0.5f, 1f to 0.5f)
     val path = androidx.compose.ui.graphics.Path()
@@ -639,8 +669,8 @@ private fun Xfer(t: Transfer) {
         } else T("to accept ${t.phrase}", 17.sp, weight = 500, maxLines = 2)
     } else {
         T(t.title, 22.sp, weight = 600, tracking = (-0.02).em, maxLines = 1)
-        // MainWindow.XferLine: "266 MB of 485 MB · 54%"
-        T("${mb(t.done)} of ${mb(t.total)} · ${kotlin.math.floor(t.progress * 100).toInt()}%", 13.sp, p.g1)
+        T("${mb(t.done)} of ${mb(t.total)}", 13.sp, p.g1, maxLines = 1)
+        XferNumbers(t)
     }
     Spacer(Modifier.height(14.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -652,6 +682,75 @@ private fun Xfer(t: Transfer) {
             Pill("Blitz", primary = true) { Blitz.run(ctx, t) }
         }
     }
+}
+
+/** Done, speed, time left. Three equal columns, so nothing moves as the numbers change; speed sits under the ring. */
+@Composable
+private fun XferNumbers(t: Transfer) {
+    val (bps, left) = steady(t)
+    val d = LocalDensity.current
+    // three numbers in a row have no room for the largest system font sizes
+    CompositionLocalProvider(LocalDensity provides androidx.compose.ui.unit.Density(d.density, d.fontScale.coerceAtMost(1.15f))) {
+        Row(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+            Stat("${kotlin.math.floor(t.progress * 100).toInt()}" to "%", "Done", Alignment.Start)
+            Stat(speedOf(bps), "Speed", Alignment.CenterHorizontally)
+            Stat(timeOf(left), "Left", Alignment.End)
+        }
+    }
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.RowScope.Stat(value: Pair<String, String>, label: String, side: Alignment.Horizontal) {
+    val p = LocalPal.current
+    Column(Modifier.weight(1f), horizontalAlignment = side) {
+        Row {
+            T(value.first, 28.sp, weight = 600, tracking = (-0.03).em, maxLines = 1, modifier = Modifier.alignByBaseline())
+            if (value.second.isNotEmpty()) T(value.second, 13.sp, p.g1, maxLines = 1, modifier = Modifier.padding(start = 4.dp).alignByBaseline())
+        }
+        T(label, 13.sp, p.g1, maxLines = 1)
+    }
+}
+
+/**
+ * Speed and seconds left, evened out so they can be read: the raw speed jumps several times a second. Time
+ * left stays unknown (null) for the first seconds, and starts over when the link changes.
+ */
+@Composable
+private fun steady(t: Transfer): Pair<Float, Int?> {
+    var shown by remember(t.share) { mutableStateOf<Pair<Float, Int?>>(0f to null) }
+    LaunchedEffect(t.share) {
+        var speed = 0f; var slow = 0f; var ticks = 0; var medium = t.medium
+        while (true) {
+            val now = t.bps.takeIf { it.isFinite() && it > 0f } ?: 0f
+            if (t.medium != medium) { medium = t.medium; ticks = 0 }
+            if (medium == "reconnecting") { speed = 0f; shown = 0f to null; delay(500); continue }
+            if (now > 0f || ticks > 0) {
+                ticks++
+                // at first take what comes; then about 1 s behind for speed, 4 s for the time left
+                speed += (now - speed) * maxOf(0.35f, 1f / ticks)
+                slow += (now - slow) * maxOf(0.12f, 1f / ticks)
+            }
+            val left = if (ticks >= 6 && slow > 1000f) kotlin.math.ceil((t.total - t.done) / slow).toInt() else null
+            shown = speed to left
+            delay(500)
+        }
+    }
+    return shown
+}
+
+private fun speedOf(bps: Float) = when {
+    bps < 1e3f -> "–" to ""
+    bps >= 1e9f -> "%.2f".format(bps / 1e9f) to "GB/s"
+    bps >= 10e6f -> "%.0f".format(bps / 1e6f) to "MB/s"
+    bps >= 1e5f -> "%.1f".format(bps / 1e6f) to "MB/s"
+    else -> "%.0f".format(bps / 1e3f) to "KB/s"
+}
+
+private fun timeOf(s: Int?) = when {
+    s == null -> "–" to ""
+    s < 60 -> "$s" to "s"
+    s < 3600 -> "${(s + 30) / 60}" to "min"
+    else -> "%.1f".format(s / 3600f) to "h"
 }
 
 @Composable
@@ -822,28 +921,56 @@ private fun ConnectionSetting() {
         ) {
             val row = 56.dp
             Column(Modifier.padding(top = 12.dp)) {
-                Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).border(1.dp, p.g2, RoundedCornerShape(14.dp))) {
-                    Column {
-                        for (m in Mode.entries) Column(
-                            Modifier.fillMaxWidth().height(row).clickable { Drift.useMode(m) }.padding(start = 42.dp, end = 14.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
-                        ) {
-                            T(m.label, 15.sp, weight = 500)
-                            T(m.note, 12.sp, p.g1, maxLines = 1)
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).border(1.dp, p.g2, RoundedCornerShape(14.dp))) {
+                    Box(Modifier.fillMaxWidth()) {
+                        Column {
+                            for (m in Mode.entries) Column(
+                                Modifier.fillMaxWidth().height(row).clickable { Drift.useMode(m) }.padding(start = 42.dp, end = 14.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+                            ) {
+                                T(m.label, 15.sp, weight = 500)
+                                T(m.note, 12.sp, p.g1, maxLines = 1)
+                            }
+                        }
+                        // stretches as it travels, like a drop pulled along
+                        val pull = kotlin.math.abs(Drift.mode.ordinal - at).coerceAtMost(1f)
+                        Canvas(Modifier.fillMaxWidth().height(row * Mode.entries.size)) {
+                            val r = 5.5.dp.toPx(); val long = r * (1f + pull * 0.9f)
+                            val c = Offset(21.dp.toPx(), row.toPx() * (at + 0.5f))
+                            drawRoundRect(p.fg, Offset(c.x - r, c.y - long), androidx.compose.ui.geometry.Size(r * 2, long * 2), androidx.compose.ui.geometry.CornerRadius(r))
                         }
                     }
-                    // stretches as it travels, like a drop pulled along
-                    val pull = kotlin.math.abs(Drift.mode.ordinal - at).coerceAtMost(1f)
-                    Canvas(Modifier.fillMaxWidth().height(row * Mode.entries.size)) {
-                        val r = 5.5.dp.toPx(); val long = r * (1f + pull * 0.9f)
-                        val c = Offset(21.dp.toPx(), row.toPx() * (at + 0.5f))
-                        drawRoundRect(p.fg, Offset(c.x - r, c.y - long), androidx.compose.ui.geometry.Size(r * 2, long * 2), androidx.compose.ui.geometry.CornerRadius(r))
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(p.g2))
+                    Row(
+                        Modifier.fillMaxWidth().height(row).toggleable(Drift.compress, role = androidx.compose.ui.semantics.Role.Switch) { Drift.useCompression(it) }.padding(start = 42.dp, end = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            T("Compression", 15.sp, weight = 500)
+                            T("Shrinks files on the way", 12.sp, p.g1, maxLines = 1)
+                        }
+                        InkSwitch(Drift.compress)
                     }
                 }
                 Spacer(Modifier.height(8.dp))
                 T("If the other device is set differently, the safer one is used.", 12.sp, p.g1)
             }
         }
+    }
+}
+
+/** On/off (as on Windows): the drop slides across and stretches on the way. The row it sits in is what you tap. */
+@Composable
+private fun InkSwitch(on: Boolean) {
+    val p = LocalPal.current
+    val at by animateFloatAsState(if (on) 1f else 0f, drop(), label = "switch")
+    val fill by androidx.compose.animation.core.animateFloatAsState(if (on) 1f else 0f, tween(200), label = "track")
+    Canvas(Modifier.size(38.dp, 22.dp)) {
+        drawRoundRect(androidx.compose.ui.graphics.lerp(p.g2, p.fg, fill), cornerRadius = androidx.compose.ui.geometry.CornerRadius(size.height / 2))
+        val r = 7.5.dp.toPx(); val gap = size.height / 2
+        val long = r * (1f + kotlin.math.abs((if (on) 1f else 0f) - at).coerceAtMost(1f) * 0.4f)
+        val x = (gap + (size.width - gap * 2) * at).coerceIn(long + 2f, size.width - long - 2f)
+        drawRoundRect(androidx.compose.ui.graphics.lerp(p.g1, p.bg, fill), Offset(x - long, size.height / 2 - r), androidx.compose.ui.geometry.Size(long * 2, r * 2), androidx.compose.ui.geometry.CornerRadius(r))
     }
 }
 
@@ -947,18 +1074,16 @@ private fun NameSetting() {
     }
 }
 
-/** Top right, as on the desktop: visibility, or the live link while something is moving. */
+/** Top right, as on the desktop: visibility, or the code while waiting. While moving it's empty: the link is by the device. */
 @Composable
 private fun StatusLine(r: Route) {
     val p = LocalPal.current
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) { while (true) { now = System.currentTimeMillis(); delay(1000) } }
-    // as on the desktop (MainWindow Meta): the link and its speed while moving (Link details swaps in
-    // the precise name), the code while waiting, link details after, visibility otherwise
+    // the code while waiting, link details after, visibility otherwise
     val t = when (r) { is Route.Xfer -> r.t; is Route.Request -> r.t; is Route.Done -> r.t; else -> null }
     val text = when {
-        t != null && t.state == TState.Xfer ->
-            "${if (Drift.linkDetails) linkDetail(t.medium) else linkName(t.medium)} · ${statusRate(t.bps)}"
+        t != null && t.state == TState.Xfer -> ""
         t != null && t.state in setOf(TState.Waiting, TState.Request) && t.pin != null -> "code ${t.pin}"
         t != null && t.state in setOf(TState.Waiting, TState.Request) -> "waiting"
         r is Route.Done && t != null && t.state == TState.Done && Drift.linkDetails && (t.medium ?: "bluetooth") != "bluetooth" -> linkDetail(t.medium)
@@ -972,11 +1097,14 @@ private fun StatusLine(r: Route) {
             "visible %d:%02d".format(left / 60, left % 60)
         }
     }
-    T(text.uppercase(), 11.sp, p.g1, mono = true, tracking = 0.08.em, maxLines = 1, modifier = Modifier.padding(end = 10.dp))
+    T(text.uppercase(), 11.sp, p.g1, mono = true, tracking = 0.08.em, maxLines = 1,
+        // as far from the activity icon as that is from the gear (the icons sit inside wider buttons)
+        modifier = Modifier.offset(x = 8.5.dp))
 }
 
 /** The link in plain words (MainWindow.LinkName). */
 private fun linkName(medium: String?) = when (medium ?: "bluetooth") {
+    "reconnecting" -> "Reconnecting"
     "bluetooth" -> "Bluetooth"
     "lan" -> "Wi-Fi"
     "hotspot", "direct", "phone_hosted" -> "Direct link"
@@ -987,6 +1115,7 @@ private fun linkName(medium: String?) = when (medium ?: "bluetooth") {
 
 /** The precise link, for Link details (MainWindow.LinkDetail). On the phone, "direct" is our own group. */
 private fun linkDetail(medium: String?) = when (medium ?: "bluetooth") {
+    "reconnecting" -> "Reconnecting"
     "bluetooth" -> "Bluetooth"
     "lan" -> "Wi-Fi LAN"
     "hotspot" -> "Hotspot"
@@ -1003,9 +1132,6 @@ private fun mb(b: Long) = when {
     b >= 10_000_000 -> "%.0f MB".format(b / 1e6)
     else -> "%.1f MB".format(maxOf(0.1, b / 1e6))
 }
-
-/** MainWindow.Rate: whole MB/s from 10 up, one decimal below. */
-private fun statusRate(bps: Float) = if (bps >= 10e6f) "%.0f MB/s".format(bps / 1e6f) else "%.1f MB/s".format(bps / 1e6f)
 
 @Composable
 private fun Setting(label: String, value: String, note: String?, chevron: Boolean = false, onClick: (() -> Unit)?) {

@@ -21,6 +21,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
 
 [dev-dependencies]
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
 
 [features]

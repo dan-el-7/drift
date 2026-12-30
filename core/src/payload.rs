@@ -219,6 +219,24 @@ pub fn file_chunk(id: i64, total_size: i64, file_name: &str, offset: i64, body: 
     offline(f)
 }
 
+/// PayloadChunk.flags, Drift only: the body is compressed (`zip`). Quick Share uses bit 0 (last chunk).
+pub const PACKED: i32 = 0x100;
+
+/// Give a file chunk a compressed body.
+pub fn set_packed(f: &mut nc::OfflineFrame, body: Vec<u8>) {
+    if let Some(c) = f.v1.as_mut().and_then(|v| v.payload_transfer.as_mut()).and_then(|p| p.payload_chunk.as_mut()) {
+        c.flags = Some(c.flags.unwrap_or(0) | PACKED);
+        c.body = Some(body);
+    }
+}
+
+/// Give a file chunk its body, as it is in the file.
+pub fn set_body(f: &mut nc::OfflineFrame, body: Vec<u8>) {
+    if let Some(c) = f.v1.as_mut().and_then(|v| v.payload_transfer.as_mut()).and_then(|p| p.payload_chunk.as_mut()) {
+        c.body = Some(body);
+    }
+}
+
 /// Number a file chunk (Drift's Dual mode: chunks travel on two links and are put back in order).
 pub fn set_index(f: &mut nc::OfflineFrame, index: i32) {
     if let Some(c) = f.v1.as_mut().and_then(|v| v.payload_transfer.as_mut()).and_then(|p| p.payload_chunk.as_mut()) {

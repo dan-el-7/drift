@@ -27,6 +27,10 @@ pub struct LocalIdentity {
     pub os: drift_core::proto::connections::os_info::OsType,
     /// The connection mode for this share; None: the one picked in Settings.
     pub mode: Option<drift_core::drift::Mode>,
+    /// Compress file chunks with a Drift device that wants it too; None: as set in Settings.
+    pub zip: Option<bool>,
+    /// Sending: the share this connection is for, if it may continue on another one.
+    pub sending: Option<std::sync::Arc<crate::resume::Sending>>,
 }
 
 impl LocalIdentity {

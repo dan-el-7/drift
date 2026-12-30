@@ -9,7 +9,7 @@ using Path = Microsoft.UI.Xaml.Shapes.Path;
 namespace Drift;
 
 /// Settings > Connection (as on the phone, Ui.kt ConnectionSetting): the mode in use with a chevron; it
-/// unfolds in place into the three modes, and an ink drop slides to the one you pick.
+/// unfolds in place into the three modes, and an ink drop slides to the one you pick. Compression sits below them.
 public sealed class ModePicker : StackPanel
 {
     public static readonly (string Id, string Name, string Note)[] Modes =
@@ -26,9 +26,10 @@ public sealed class ModePicker : StackPanel
     private readonly TranslateTransform _drop = new();
     private readonly Button[] _rows;
     private readonly Button _head;
+    private readonly Control _zip;
     private bool _open;
 
-    public ModePicker(string mode, Action<string> pick)
+    public ModePicker(string mode, Action<string> pick, Control compression)
     {
         Spacing = 8;
         var head = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
@@ -66,7 +67,20 @@ public sealed class ModePicker : StackPanel
             Width = 10, Height = 10, Fill = Ink(D.Fg), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
             Margin = new Thickness(15, (RowH - 10) / 2, 0, 0), RenderTransform = _drop, IsHitTestVisible = false,
         });
-        _card = new Border { Child = body, BorderBrush = Ink(D.Grey2), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(14), Height = 0, Opacity = 0, Visibility = Visibility.Collapsed };
+        var zip = new Grid { Height = RowH, Padding = new Thickness(38, 0, 14, 0) };
+        var about = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        about.Children.Add(Text("Compression", 13, D.Fg, medium: true));
+        about.Children.Add(Text("Shrinks files on the way", 11.5, D.Grey1));
+        zip.Children.Add(about);
+        _zip = compression;
+        _zip.HorizontalAlignment = HorizontalAlignment.Right;
+        _zip.VerticalAlignment = VerticalAlignment.Center;
+        zip.Children.Add(_zip);
+        var all = new StackPanel();
+        all.Children.Add(body);
+        all.Children.Add(new Border { Height = 1, Background = Ink(D.Grey2) });
+        all.Children.Add(zip);
+        _card = new Border { Child = all, BorderBrush = Ink(D.Grey2), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(14), Height = 0, Opacity = 0, Visibility = Visibility.Collapsed };
         Children.Add(_card);
         Select(Math.Max(0, Array.FindIndex(Modes, m => m.Id == mode)), animate: false);
     }
@@ -85,12 +99,13 @@ public sealed class ModePicker : StackPanel
         var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
         Move(_turn, "Angle", open ? 180 : 0, 240, ease);
         Move(_card, "Opacity", open ? 1 : 0, 200, ease);
-        Move(_card, "Height", open ? RowH * Modes.Length + 2 : 0, 280, ease, () =>
+        Move(_card, "Height", open ? RowH * (Modes.Length + 1) + 3 : 0, 280, ease, () =>
         {
             if (!_open) _card.Visibility = Visibility.Collapsed;
             else _card.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = !D.ReducedMotion });
         });
         foreach (var r in _rows) r.IsTabStop = open;
+        _zip.IsTabStop = open;
     }
 
     private static void Move(DependencyObject target, string property, double to, int ms, EasingFunctionBase ease, Action? then = null)

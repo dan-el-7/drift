@@ -152,6 +152,11 @@ impl HandshakeResult {
         Self { auth_string: self.auth_string, next_secret: hkdf32(b"Drift second link v1", &self.next_secret, b"") }
     }
 
+    /// What both ends remember of this connection, to know each other again (`resume`).
+    pub fn resume_secret(&self) -> [u8; 32] {
+        hkdf32(b"Drift resume v1", &self.next_secret, b"")
+    }
+
     pub fn session_keys(&self, role: Role) -> SessionKeys {
         let d2d_client = hkdf32(&D2D_SALT, &self.next_secret, b"client");
         let d2d_server = hkdf32(&D2D_SALT, &self.next_secret, b"server");

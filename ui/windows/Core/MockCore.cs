@@ -39,7 +39,8 @@ public sealed class MockCore : ICore
     }
 
     public void SetMode(string mode) { }
-    public void Start(string deviceName, string downloadDir, string mode = "direct")
+    public void SetCompress(bool on) { }
+    public void Start(string deviceName, string downloadDir, string mode = "direct", bool compress = true)
     {
         _dir = downloadDir;
         _ = Task.Run(async () =>

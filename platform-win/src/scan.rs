@@ -100,3 +100,44 @@ pub fn scan_classic(tx: mpsc::UnboundedSender<Seen>) -> Result<ClassicScanner> {
     w.Start()?;
     Ok(ClassicScanner(w))
 }
+
+/// Does this PC hear any Bluetooth device at all? Returns at the first advert, from anyone; false after
+/// `limit` of silence. None: Bluetooth is off or missing, so there's nothing to conclude.
+///
+/// The Realtek chip here stops answering now and then (after sleep, after long use: BTHUSB event 3 in the
+/// System log). Windows still says everything runs, but nothing is heard and nobody finds us until the
+/// radio is restarted.
+pub async fn hears_anyone(limit: std::time::Duration) -> Option<bool> {
+    if !radio_on().await {
+        return None;
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+    let start = || -> Result<BleScanner> {
+        let w = BluetoothLEAdvertisementWatcher::new()?;
+        w.SetScanningMode(BluetoothLEScanningMode::Passive)?;
+        w.Received(&TypedEventHandler::new(move |_: Ref<BluetoothLEAdvertisementWatcher>, _: Ref<BluetoothLEAdvertisementReceivedEventArgs>| {
+            let _ = tx.send(());
+            Ok(())
+        }))?;
+        w.Start()?;
+        Ok(BleScanner(w))
+    };
+    let scanner = start().ok()?;
+    let heard = matches!(tokio::time::timeout(limit, rx.recv()).await, Ok(Some(())));
+    if !heard {
+        // stopped under us, or switched off meanwhile: that's not silence
+        let running = scanner.0.Status().is_ok_and(|s| s == windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementWatcherStatus::Started);
+        if !running || !radio_on().await {
+            return None;
+        }
+    }
+    Some(heard)
+}
+
+async fn radio_on() -> bool {
+    let state = async {
+        let adapter = windows::Devices::Bluetooth::BluetoothAdapter::GetDefaultAsync()?.await?;
+        adapter.GetRadioAsync()?.await?.State()
+    };
+    state.await.is_ok_and(|s: windows::Devices::Radios::RadioState| s == windows::Devices::Radios::RadioState::On)
+}
