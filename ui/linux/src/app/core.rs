@@ -49,6 +49,8 @@ pub struct Event {
     pub total: u64,
     pub bps: f64,
     pub path: Option<String>,
+    /// Which file of the share (`saved`, `file`).
+    pub index: usize,
     pub text: Option<String>,
     /// Which known problem a warning is about.
     pub code: Option<String>,

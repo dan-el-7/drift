@@ -1,7 +1,9 @@
 //! One share as the window sees it, and how its numbers are written.
+use serde::{Deserialize, Serialize};
+
 use super::core::FileInfo;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum State {
     Connecting,
     Request,
@@ -11,6 +13,17 @@ pub enum State {
     Declined,
     Cancelled,
     Failed,
+}
+
+/// How far one file of a share got.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum End {
+    /// Received here, or confirmed saved by the Drift device it went to.
+    Arrived,
+    /// All of it left this PC, but the other side never confirmed it (stock Quick Share can't).
+    Sent,
+    /// Not all of it got across.
+    Missing,
 }
 
 #[derive(Default, Clone)]
@@ -49,6 +62,8 @@ pub struct Transfer {
     pub ended: f64,
     pub mode: Option<String>,
     pub queued: bool,
+    /// Per file, as the core reports them: left this PC (false), or saved over there or here (true).
+    pub marks: std::collections::HashMap<usize, bool>,
 }
 
 impl Default for State {
@@ -66,6 +81,18 @@ impl Transfer {
     }
     pub fn active(&self) -> bool {
         matches!(self.state, State::Connecting | State::Request | State::Waiting | State::Xfer)
+    }
+    pub fn mark(&mut self, file: usize, saved: bool) {
+        *self.marks.entry(file).or_default() |= saved;
+    }
+    pub fn end(&self, file: usize) -> End {
+        match self.marks.get(&file) {
+            _ if self.state == State::Done => End::Arrived,
+            Some(true) => End::Arrived,
+            // a Drift device confirms every file it saves, so there "sent" alone isn't enough
+            Some(false) if !self.marks.values().any(|saved| *saved) => End::Sent,
+            _ => End::Missing,
+        }
     }
     pub fn text_only(&self) -> bool {
         self.files.is_empty() && self.texts > 0

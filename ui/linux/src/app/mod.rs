@@ -1,6 +1,7 @@
 mod core;
 mod desktop;
 mod digits;
+mod history;
 mod looks;
 mod paint;
 mod pill;

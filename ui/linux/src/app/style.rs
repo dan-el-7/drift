@@ -87,6 +87,8 @@ window.drift { background: $bg; color: $fg; border-radius: 14px; font-family: "G
 .med { font-weight: 500; }
 .mono { font-family: "Geist Mono"; font-size: 10.5px; letter-spacing: 0.42px; color: $g1; }
 
+.mono.ink { color: $fg; }
+
 .mark, .crumb { font-size: 15px; font-weight: 600; letter-spacing: -0.75px; }
 .crumb { letter-spacing: -0.62px; }
 .meta { font-family: "Geist Mono"; font-size: 10.5px; font-weight: 500; letter-spacing: 0.63px; color: $g1; }

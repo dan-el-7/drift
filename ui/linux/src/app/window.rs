@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -12,13 +13,14 @@ use gtk::{gdk, gio, glib, graphene};
 use serde_json::json;
 
 use super::core::{Core, Event, TrustedDevice};
+use super::history::{History, Past};
 use super::looks::{Look, Looks, text, text_layout};
 use super::paint::{Painter, Sized, alpha, circle, disc, polyline, round};
 use super::pill::SendPill;
 use super::settings::Settings;
 use super::stage::{Mode, Model, clamp};
 use super::style::palette;
-use super::transfer::{State, Transfer, capital, is_web_link, mb, speed, time_left};
+use super::transfer::{End, State, Transfer, capital, is_web_link, mb, speed, time_left};
 use super::{Args, follow_theme};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -55,6 +57,10 @@ struct St {
     /// Whether this PC can join direct links: ready | missing | old | unsupported | off.
     direct: String,
     trusted_page: bool,
+    history: History,
+    /// The finished share Activity shows by itself, and where its list was scrolled to.
+    past: Option<Arc<Past>>,
+    list_at: f64,
     nodes: Vec<(String, gtk::Button)>,
     act_sig: String,
     dock_sig: String,
@@ -91,6 +97,8 @@ pub struct Inner {
     notice_run: Cell<u32>,
     notice_at: Cell<i64>,
     sheet_on: Cell<bool>,
+    /// Goes up with every scroll asked for: only the newest one counts.
+    scroll_run: Cell<u32>,
     quitting: Cell<bool>,
 
     stage: Painter,
@@ -240,6 +248,7 @@ impl Win {
     pub fn new(app: &adw::Application, args: &Args) -> Win {
         // where settings, the device key and the log live (DRIFT_DATA_DIR: a separate copy for tests)
         let dir = std::env::var_os("DRIFT_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| glib::user_data_dir().join(if args.has("--mock") { "drift-mock" } else { "drift" }));
+        let history = History::load(&dir);
         let settings = Settings::load(&dir);
         let (core, events) = if args.has("--mock") {
             Core::mock(&settings.folder, args.after("--pin").first().cloned())
@@ -424,6 +433,9 @@ impl Win {
                 send_text: None,
                 trusted: vec![],
                 trusted_page: false,
+                history,
+                past: None,
+                list_at: 0.0,
                 nodes: vec![],
                 act_sig: String::new(),
                 dock_sig: String::new(),
@@ -448,6 +460,7 @@ impl Win {
             notice_run: Cell::new(0),
             notice_at: Cell::new(0),
             sheet_on: Cell::new(false),
+            scroll_run: Cell::new(0),
             quitting: Cell::new(false),
             win,
             stage,
@@ -618,6 +631,13 @@ impl Win {
         let w = self.clone();
         once(1, move || {
             w.core.stop();
+            // what was still going ends here, and the core no longer says so
+            let going: Vec<T> = w.st.borrow().transfers.iter().filter(|t| t.borrow().active()).cloned().collect();
+            for t in going.iter().rev() {
+                t.borrow_mut().state = State::Cancelled;
+                w.remember(t, Some("Drift was closed".into()));
+            }
+            w.st.borrow_mut().history.close();
             w.app.quit();
         });
     }
@@ -770,6 +790,7 @@ impl Win {
                 };
                 {
                     let mut t = t.borrow_mut();
+                    t.marks.clear(); // starting (again): nothing has arrived on this link yet
                     (t.share, t.pin, t.state, t.queued) = (e.share, e.pin, State::Waiting, e.queued);
                     if let Some(n) = e.name {
                         t.peer = n;
@@ -810,7 +831,9 @@ impl Win {
                 t.text = e.text;
                 t.text_kind = e.text_kind.or(t.text_kind.take());
             }
+            ("file", Some(t)) => t.borrow_mut().mark(e.index, e.state.as_deref() == Some("saved")),
             ("saved", Some(t)) => {
+                t.borrow_mut().mark(e.index, true);
                 // a folder opens as a whole, not its last file
                 let path = e.path.map(PathBuf::from);
                 let base = self.st.borrow().settings.folder.clone();
@@ -850,6 +873,13 @@ impl Win {
         }
     }
 
+    fn remember(&self, t: &T, why: Option<String>) {
+        // "Try again: ..." is advice for right then
+        let why = why.map(|w| w.split(". Try again").next().unwrap_or_default().to_string());
+        let past = Past::of(&t.borrow(), why);
+        self.st.borrow_mut().history.add(past);
+    }
+
     fn finish(&self, t: &T, state: State, msg: Option<String>) {
         // the core may report the end of a share the user already ended here
         if !t.borrow().active() {
@@ -861,6 +891,7 @@ impl Win {
             t.state = state;
             t.ended = self.now();
         }
+        self.remember(t, msg.clone());
         let v = t.borrow().clone();
         self.app.withdraw_notification(&v.share.to_string());
         if !self.win.is_active() {
@@ -894,6 +925,12 @@ impl Win {
     fn back(&self) {
         match self.route() {
             Route::Home => {}
+            Route::Activity if self.st.borrow().past.is_some() => {
+                self.st.borrow_mut().past = None;
+                self.render_sheet();
+                let at = self.st.borrow().list_at;
+                self.scroll_to(at);
+            }
             Route::Settings if self.st.borrow().trusted_page => {
                 self.st.borrow_mut().trusted_page = false;
                 self.render_sheet();
@@ -912,6 +949,7 @@ impl Win {
             let mut st = self.st.borrow_mut();
             st.route = route;
             st.trusted_page = false;
+            st.past = None;
             if focus.is_some() {
                 st.focus = focus;
             }
@@ -1119,8 +1157,8 @@ impl Win {
             Route::Activity => {
                 let st = self.st.borrow();
                 let running = st.transfers.iter().filter(|t| t.borrow().active()).count();
-                let all = st.transfers.len();
-                (String::new(), if all == 0 { "Nothing yet".into() } else { format!("{running} running · {} finished", all - running) })
+                let finished = st.history.shares.len();
+                (String::new(), if running + finished == 0 { "Nothing yet".into() } else { format!("{running} running · {finished} finished") })
             }
             Route::Settings => (String::new(), format!("Drift {} · works with Quick Share", env!("CARGO_PKG_VERSION"))),
         };
@@ -1247,12 +1285,20 @@ impl Win {
     }
 
     fn open_file(&self, t: &T) {
-        let l = gtk::FileLauncher::new(Some(&gio::File::for_path(self.saved_path(t))));
+        self.open_path(&self.saved_path(t));
+    }
+
+    fn open_path(&self, p: &Path) {
+        let l = gtk::FileLauncher::new(Some(&gio::File::for_path(p)));
         self.launch(l.launch_future(Some(&self.win)));
     }
 
     fn show_in_folder(&self, t: &T) {
-        let l = gtk::FileLauncher::new(Some(&gio::File::for_path(self.saved_path(t))));
+        self.show_path(&self.saved_path(t));
+    }
+
+    fn show_path(&self, p: &Path) {
+        let l = gtk::FileLauncher::new(Some(&gio::File::for_path(p)));
         self.launch(l.open_containing_folder_future(Some(&self.win)));
     }
 
@@ -1580,17 +1626,27 @@ impl Win {
         if self.route() == Route::Settings {
             return if self.st.borrow().trusted_page { self.render_trusted() } else { self.render_settings() };
         }
-        let all = self.st.borrow().transfers.clone();
-        let sig = all.iter().map(|t| format!("{}:{:?}|", t.borrow().key, t.borrow().state)).collect::<String>() + "activity";
+        let open = self.st.borrow().past.clone();
+        if let Some(past) = open {
+            return self.render_past(&past);
+        }
+        // what's running, then what's finished (that list outlives a restart)
+        let (all, past) = {
+            let st = self.st.borrow();
+            (st.transfers.iter().filter(|t| t.borrow().active()).cloned().collect::<Vec<T>>(), st.history.shares.clone())
+        };
+        let sig = all.iter().map(|t| format!("{}:{:?}|", t.borrow().key, t.borrow().state)).collect::<String>()
+            + &format!("activity {} {:?}", past.len(), past.first().map(Arc::as_ptr));
         if sig == self.st.borrow().sheet_sig {
             for (t, l) in &self.st.borrow().status_live {
                 l.set_label(&t.borrow().status());
             }
             return;
         }
+        let at = self.sheet.vadjustment().value();
         clear(&self.body);
         let mut live = vec![];
-        if all.is_empty() {
+        if all.is_empty() && past.is_empty() {
             let l = wrapped("Nothing yet. Things you send and receive show up here.", &["g1"]);
             l.set_margin_top(20);
             l.set_margin_start(8);
@@ -1599,32 +1655,188 @@ impl Win {
         }
         for t in &all {
             let v = t.borrow().clone();
-            let icon = if v.state == State::Done { done_icon() } else { Painter::new(14, 14, |_, s, _, _| circle(s, 7.0, 7.0, 6.0, 1.0, &palette().g1)) };
-            icon.set_size_request(22, -1);
-            let words = column(1);
-            words.set_hexpand(true);
-            words.append(&cut(&v.title(), &["med"]));
-            words.append(&cut(&format!("{} {} · {}", if v.incoming { "From" } else { "To" }, v.peer, mb(v.size())), &["sub"]));
-            let status = label(&v.status(), &["mono"]);
-            let line = row(12);
-            line.append(&icon);
-            line.append(&words);
-            line.append(&status);
-            let b = button(&["bare", "row"], &line, &format!("{}, {}", v.title(), v.status()));
+            let sub = format!("{} {} · {}", if v.incoming { "From" } else { "To" }, v.peer, mb(v.size()));
+            let (b, status) = self.share_row(false, &v.title(), &sub, &v.status());
             let (w, tt) = (self.clone(), t.clone());
-            b.connect_clicked(move |_| {
-                if tt.borrow().active() {
-                    w.open_transfer(&tt);
-                } else if tt.borrow().saved.is_some() {
-                    w.open_file(&tt);
-                }
-            });
-            self.body.append(&b);
+            b.connect_clicked(move |_| w.open_transfer(&tt));
             live.push((t.clone(), status));
         }
-        let mut st = self.st.borrow_mut();
-        st.sheet_sig = sig;
-        st.status_live = live;
+        for p in &past {
+            let sub = format!("{} {} · {}", if p.incoming { "From" } else { "To" }, p.peer, p.when());
+            let (b, status) = self.share_row(p.outcome == State::Done, &p.title, &sub, &p.status());
+            set_class(&status, "ink", p.outcome != State::Done);
+            let (w, p) = (self.clone(), p.clone());
+            b.connect_clicked(move |_| {
+                let at = w.sheet.vadjustment().value();
+                {
+                    let mut st = w.st.borrow_mut();
+                    (st.past, st.list_at) = (Some(p.clone()), at);
+                }
+                w.render_sheet();
+                w.scroll_to(0.0);
+            });
+        }
+        if !past.is_empty() {
+            self.body.append(&self.clear_button());
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            st.sheet_sig = sig;
+            st.status_live = live;
+        }
+        self.scroll_to(at);
+    }
+
+    /// Once the new contents have their size: until then there's nowhere to scroll to, and nothing is painted.
+    fn scroll_to(&self, y: f64) {
+        let run = self.scroll_run.get() + 1;
+        self.scroll_run.set(run);
+        self.body.set_opacity(if y > 0.0 { 0.0 } else { 1.0 });
+        let (w, frames) = (self.clone(), Cell::new(0));
+        self.body.add_tick_callback(move |body, _| {
+            if w.scroll_run.get() != run {
+                return glib::ControlFlow::Break; // a newer one took over
+            }
+            let adj = w.sheet.vadjustment();
+            adj.set_value(y);
+            // the first frame still has the old contents' size
+            if frames.replace(frames.get() + 1) < 1 {
+                return glib::ControlFlow::Continue;
+            }
+            body.set_opacity(1.0);
+            glib::ControlFlow::Break
+        });
+    }
+
+    /// A line of Activity: what, with whom, and how it stands.
+    fn share_row(&self, done: bool, title: &str, sub: &str, status: &str) -> (gtk::Button, gtk::Label) {
+        let icon = if done { done_icon() } else { Painter::new(14, 14, |_, s, _, _| circle(s, 7.0, 7.0, 6.0, 1.0, &palette().g1)) };
+        icon.set_size_request(22, -1);
+        let words = column(1);
+        words.set_hexpand(true);
+        words.append(&cut(title, &["med"]));
+        words.append(&cut(sub, &["sub"]));
+        let status = label(status, &["mono"]);
+        let line = row(12);
+        line.append(&icon);
+        line.append(&words);
+        line.append(&status);
+        let b = button(&["bare", "row"], &line, &format!("{title}, {}", status.label()));
+        self.body.append(&b);
+        (b, status)
+    }
+
+    /// At the end of the list, out of the way of the clicks that get you here, and it asks once more.
+    fn clear_button(&self) -> gtk::Button {
+        let text = label("Clear activity", &[]);
+        let b = button(&["bare", "plain", "g1"], &text, "Clear activity");
+        b.set_halign(gtk::Align::Start);
+        b.set_margin_top(10);
+        b.set_margin_bottom(16);
+        let (w, asked) = (self.clone(), Rc::new(Cell::new(0u32)));
+        b.connect_clicked(move |b| {
+            if asked.get() % 2 == 1 {
+                w.st.borrow_mut().history.clear();
+                w.render_sheet();
+                return w.render_footer(false);
+            }
+            let ask = asked.get() + 1; // odd: waiting for the second click
+            asked.set(ask);
+            let say = |b: &gtk::Button, t: &gtk::Label, s: &str, sure: bool| {
+                t.set_label(s);
+                set_class(b, "g1", !sure);
+                b.update_property(&[gtk::accessible::Property::Label(s)]);
+            };
+            say(b, &text, "Click again to clear everything", true);
+            let (b, text, asked) = (b.clone(), text.clone(), asked.clone());
+            once(4000, move || if asked.get() == ask {
+                asked.set(ask + 1);
+                say(&b, &text, "Clear activity", false);
+            });
+        });
+        b
+    }
+
+    /// One finished share by itself: how it ended, why, and what became of each file.
+    fn render_past(&self, p: &Arc<Past>) {
+        let sig = format!("past {:?}", Arc::as_ptr(p));
+        if sig == self.st.borrow().sheet_sig {
+            return;
+        }
+        clear(&self.body);
+        {
+            let mut st = self.st.borrow_mut();
+            st.sheet_sig = sig;
+            st.status_live.clear();
+        }
+        let back = button(&["bare", "plain"], &label("‹  Activity", &[]), "Back to Activity");
+        back.set_halign(gtk::Align::Start);
+        back.set_margin_bottom(8);
+        let w = self.clone();
+        back.connect_clicked(move |_| w.back());
+        self.body.append(&back);
+
+        let head = column(3);
+        head.set_margin_start(9);
+        head.set_margin_end(8);
+        head.set_margin_bottom(14);
+        head.append(&cut(&format!("{} {} · {}", if p.incoming { "From" } else { "To" }, p.peer, p.when()), &["g1"]));
+        head.append(&label(p.outcome(), &["headline"]));
+        if let Some(t) = p.tally() {
+            head.append(&wrapped(&t, &["med"]));
+        }
+        if let Some(e) = &p.error {
+            head.append(&wrapped(e, &["g1"]));
+        }
+        if let Some(path) = p.saved.as_ref().map(PathBuf::from) {
+            if path.exists() {
+                let pills = row(8);
+                pills.set_margin_top(10);
+                let at = path.clone();
+                if p.whole {
+                    pills.append(&self.pill(if path.is_dir() { "Open folder" } else { "Open" }, &["solid"], move |w| w.open_path(&at)));
+                }
+                if !path.is_dir() {
+                    pills.append(&self.pill("Show in folder", &[], move |w| w.show_path(&path)));
+                }
+                head.append(&pills);
+            } else {
+                head.append(&wrapped("It has been moved or deleted since.", &["g1"]));
+            }
+        }
+        self.body.append(&head);
+
+        let line = |name: &str, sub: &str, status: &str, missing: bool| {
+            let words = column(1);
+            words.set_hexpand(true);
+            words.append(&cut(name, &["med"]));
+            if !sub.is_empty() {
+                words.append(&cut(sub, &["sub"]));
+            }
+            let l = row(12);
+            l.add_css_class("row");
+            l.append(&words);
+            l.append(&label(status, if missing { &["mono", "ink"] } else { &["mono"] }));
+            self.body.append(&l);
+        };
+        if p.files.is_empty() {
+            line(&p.title, "", "", false);
+        }
+        for f in &p.files {
+            let sub = f.folder.iter().cloned().chain([mb(f.size)]).collect::<Vec<_>>().join(" · ");
+            let status = match f.end {
+                End::Arrived if p.incoming => "SAVED",
+                End::Arrived => "ARRIVED",
+                End::Sent => "NOT CONFIRMED",
+                End::Missing => "DIDN'T ARRIVE",
+            };
+            line(&f.name, &sub, status, f.end == End::Missing);
+        }
+        if p.count > p.files.len() {
+            let l = label(&format!("and {} more", p.count - p.files.len()), &["g1"]);
+            (l.set_margin_start(8), l.set_margin_top(10), l.set_margin_bottom(16));
+            self.body.append(&l);
+        }
     }
 
     fn setting(&self, name: &str, control: &impl IsA<gtk::Widget>, note: Option<&str>) {
