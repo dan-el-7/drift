@@ -18,9 +18,14 @@ pub struct Ears {
 impl Ears {
     /// One listen. `looking`: the user is searching for a device right now. True: tell them, once per
     /// outage. While only waiting to be found, silence means something only if there used to be sound.
-    pub fn listened(&mut self, heard: bool, looking: bool) -> bool {
+    /// `busy`: a share is running by now. It takes the radio's time, so that silence doesn't count, and
+    /// nobody wants to hear about it over their transfer.
+    pub fn listened(&mut self, heard: bool, looking: bool, busy: bool) -> bool {
         if heard {
             *self = Ears { heard_before: true, ..Default::default() };
+            return false;
+        }
+        if busy {
             return false;
         }
         self.silent += 1;
@@ -84,15 +89,24 @@ mod tests {
     #[test]
     fn speaks_up_once_per_outage_and_not_in_an_empty_place() {
         let mut e = Ears::default();
-        assert!(!e.listened(false, false) && !e.listened(false, false) && !e.listened(false, false), "never heard anyone here: maybe there's no one");
-        assert!(e.listened(false, true), "but someone looking for a device should know");
-        assert!(!e.listened(false, true), "once");
-        assert!(!e.listened(true, true));
+        assert!(!e.listened(false, false, false) && !e.listened(false, false, false) && !e.listened(false, false, false), "never heard anyone here: maybe there's no one");
+        assert!(e.listened(false, true, false), "but someone looking for a device should know");
+        assert!(!e.listened(false, true, false), "once");
+        assert!(!e.listened(true, true, false));
         assert!(!e.quiet());
-        assert!(!e.listened(false, false), "one silent listen can be chance");
+        assert!(!e.listened(false, false, false), "one silent listen can be chance");
         assert!(e.quiet());
-        assert!(e.listened(false, false), "it did hear before: this is new");
-        assert!(!e.listened(false, false));
+        assert!(e.listened(false, false, false), "it did hear before: this is new");
+        assert!(!e.listened(false, false, false));
+    }
+
+    #[test]
+    fn a_share_that_started_meanwhile_is_left_alone() {
+        let mut e = Ears::default();
+        assert!(!e.listened(true, true, false));
+        assert!(!e.listened(false, true, false));
+        assert!(!e.listened(false, true, true), "the user pressed Send while we listened");
+        assert!(e.listened(false, true, false), "still silent once it's over");
     }
 
     #[test]

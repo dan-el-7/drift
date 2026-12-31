@@ -461,6 +461,7 @@ public sealed partial class MainWindow : Window
         _route = route;
         if (focus != null) _focus = focus;
         var t = _focus;
+        if (route == Route.Transfer && NoticeTitle.Text.StartsWith(DeafBluetooth)) HideNotice(); // not over a transfer that works
 
         BackButton.Visibility = route == Route.Home ? Visibility.Collapsed : Visibility.Visible;
         Mark.Visibility = route == Route.Home ? Visibility.Visible : Visibility.Collapsed;
@@ -1019,6 +1020,7 @@ public sealed partial class MainWindow : Window
     }
 
     private const string SlowLink = "Slow link:";
+    private const string DeafBluetooth = "Bluetooth can't hear"; // the core's bluetooth_silent
     private bool HideSlowNotice()
     {
         if (NoticeCard.Visibility != Visibility.Visible || !NoticeTitle.Text.StartsWith(SlowLink)) return false;

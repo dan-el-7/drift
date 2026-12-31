@@ -115,6 +115,7 @@ pub async fn hears_anyone(limit: std::time::Duration) -> Option<bool> {
     let start = || -> Result<BleScanner> {
         let w = BluetoothLEAdvertisementWatcher::new()?;
         w.SetScanningMode(BluetoothLEScanningMode::Passive)?;
+        let _ = w.SetAllowExtendedAdvertisements(true); // a phone with Drift may be the only thing on air
         w.Received(&TypedEventHandler::new(move |_: Ref<BluetoothLEAdvertisementWatcher>, _: Ref<BluetoothLEAdvertisementReceivedEventArgs>| {
             let _ = tx.send(());
             Ok(())

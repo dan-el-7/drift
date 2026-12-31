@@ -372,7 +372,9 @@ async fn run(mut cfg: drift_app::Config, mut cmds: mpsc::UnboundedReceiver<Cmd>,
     // Watchdog: while visible, bring back what the OS stopped under us (a Bluetooth radio restart
     // kills Windows' advertisement for good; until now only hiding and showing again fixed it).
     #[cfg(windows)]
-    let (ears, mut when, mut looking) = (Arc::new(tokio::sync::Mutex::new(ears::Ears::default())), ears::When::new(Instant::now(), std::time::SystemTime::now()), false);
+    let (mut ears, mut when, mut looking) = (ears::Ears::default(), ears::When::new(Instant::now(), std::time::SystemTime::now()), false);
+    #[cfg(windows)]
+    let mut listening: Option<mpsc::UnboundedReceiver<bool>> = None; // what a running listen heard
     let mut watchdog = tokio::time::interval(Duration::from_secs(5));
     watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -383,19 +385,28 @@ async fn run(mut cfg: drift_app::Config, mut cmds: mpsc::UnboundedReceiver<Cmd>,
                 #[cfg(windows)]
                 {
                     let busy = service.as_ref().is_some_and(|s| s.busy()) || !sh.sends.lock().unwrap().is_empty();
-                    let quiet = ears.try_lock().is_ok_and(|e| e.quiet());
-                    if when.due(Instant::now(), std::time::SystemTime::now(), quiet) && !busy && (looking || service.is_some()) {
-                        let (ears, sh, looking) = (ears.clone(), sh.clone(), looking);
+                    if let Some(rx) = &mut listening {
+                        loop {
+                            match rx.try_recv() {
+                                Ok(heard) if ears.listened(heard, looking, busy) => {
+                                    // seen while headphones kept playing: the adapter still held its connections
+                                    tracing::warn!("no Bluetooth device heard at all: the adapter is probably stuck");
+                                    sh.emit.send(json!({ "t": "warning", "code": "bluetooth_silent", "text": "Bluetooth can't hear new devices",
+                                        "detail": "Devices that aren't on your Wi-Fi may not show up. Restarting it helps. Headphones will reconnect." }));
+                                }
+                                Ok(_) => {}
+                                Err(mpsc::error::TryRecvError::Empty) => break,
+                                Err(mpsc::error::TryRecvError::Disconnected) => { listening = None; break }
+                            }
+                        }
+                    }
+                    if when.due(Instant::now(), std::time::SystemTime::now(), ears.quiet()) && !busy && listening.is_none() && (looking || service.is_some()) {
+                        let (tx, rx) = mpsc::unbounded_channel();
+                        listening = Some(rx);
                         tokio::spawn(async move {
-                            let Ok(mut e) = ears.try_lock() else { return }; // still listening
                             for _ in 0..2 {
                                 let Some(heard) = ears::listen().await else { return };
-                                if e.listened(heard, looking) {
-                                    tracing::warn!("no Bluetooth device heard at all: the adapter has probably stopped responding");
-                                    sh.emit.send(json!({ "t": "warning", "code": "bluetooth_silent", "text": "Bluetooth stopped responding",
-                                        "detail": "Phones can't find this PC until it restarts. Your other Bluetooth devices will reconnect." }));
-                                }
-                                if heard { return }
+                                if tx.send(heard).is_err() || heard { return }
                             }
                         });
                     }

@@ -9,6 +9,7 @@ fn main() -> windows::core::Result<()> {
     let heard: Arc<Mutex<HashMap<u64, (u32, bool, i16)>>> = Default::default();
     let w = BluetoothLEAdvertisementWatcher::new()?;
     w.SetScanningMode(BluetoothLEScanningMode::Active)?;
+    w.SetAllowExtendedAdvertisements(true)?; // as phones with Drift send them
     let h = heard.clone();
     w.Received(&TypedEventHandler::new(move |_, a: windows::core::Ref<BluetoothLEAdvertisementReceivedEventArgs>| {
         if let Some(a) = a.as_ref() {
