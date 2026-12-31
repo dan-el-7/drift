@@ -4,7 +4,7 @@ Quick Share for Windows and Linux, made to be quick.
 
 Drift sends files between your PC and any Android phone using Google's Quick Share protocol, so it works with the share sheet you already have. When both sides run Drift, it skips your Wi-Fi network and opens a direct link between the two devices instead. In my tests that's 100+ MB/s on 5 GHz with the phone near the laptop, even for videos, which don't compress. LocalSend on the same Wi-Fi did 9.
 
-<p align="center"><img src="docs/drift.png" alt="Drift on Windows (choosing a device, receiving over a direct link) and on Android" width="900"></p>
+<p align="center"><img src="docs/drift.png" alt="Drift on Windows (home, sending over a direct link at 106 MB/s) and the same transfer on Android" width="900"></p>
 
 ## Get it
 
