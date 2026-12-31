@@ -57,6 +57,15 @@ public sealed partial class MainWindow : Window
         public readonly Steady Steady = new(); // speed and time left, as shown
         public bool IsLink => TextKind == "url" && TextBody is { } u && (u.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || u.StartsWith("https://", StringComparison.OrdinalIgnoreCase));
         public long EndedMs;
+        /// Per file, as the core reports them: left this PC (false), or saved over there or here (true).
+        public readonly Dictionary<int, bool> Marks = new();
+        public void Mark(int file, bool saved) => Marks[file] = saved || Marks.GetValueOrDefault(file);
+        public FileEnd End(int file) =>
+            State == TState.Done ? FileEnd.Arrived
+            : !Marks.TryGetValue(file, out var saved) ? FileEnd.Missing
+            : saved ? FileEnd.Arrived
+            // a Drift device confirms every file it saves, so there "sent" alone isn't enough
+            : Marks.ContainsValue(true) ? FileEnd.Missing : FileEnd.Sent;
         public double P => Total > 0 ? Math.Clamp((double)Done / Total, 0, 1) : 0;
         public long Size => Total > 0 ? Total : Files.Sum(f => f.Size);
         private string TextNoun => TextKind switch { "url" => "a link", "phone" => "a phone number", "address" => "an address", _ => "some text" };
@@ -120,6 +129,7 @@ public sealed partial class MainWindow : Window
         _pal = new Palette(D.Fg, D.Bg, D.Grey1, D.Grey2);
         Shell.DataDir.Migrate();
         LoadSettings();
+        _history = new History(core is MockCore && !Shell.DataDir.Overridden ? null : Shell.DataDir.Path);
         SetLook(_s.Look);
         SetupChrome();
         SetupShell();
@@ -158,6 +168,7 @@ public sealed partial class MainWindow : Window
             _tray?.Dispose();
             _notices?.Dispose();
             _core.Dispose();
+            RememberRunning();
         };
         _core.Start(_s.Name, _s.Folder, _s.Mode, _s.Compress); // the name phones show
         ApplyVisibility();               // the app opens visible for 10 minutes, unless set otherwise
@@ -288,6 +299,7 @@ public sealed partial class MainWindow : Window
                 }
                 if (t == null) { t = new Transfer { Incoming = false }; _transfers.Insert(0, t); }
                 t.Share = e.Share; t.Pin = e.Pin; t.State = TState.Waiting; t.Queued = e.Queued;
+                t.Marks.Clear(); // starting (again): nothing has arrived on this link yet
                 if (e.Name != null) t.Peer = e.Name;
                 if (e.Files is { Length: > 0 }) t.Files = e.Files;
                 if (_focus == t && _route == Route.Waiting) Go(Route.Waiting, t);
@@ -319,7 +331,11 @@ public sealed partial class MainWindow : Window
                 t.TextBody = e.Text;
                 t.TextKind = e.TextKind ?? t.TextKind;
                 break;
+            case "file" when Find(e.Share) is { } t:
+                t.Mark(e.Index, e.State == "saved");
+                break;
             case "saved" when Find(e.Share) is { } t:
+                t.Mark(e.Index, true);
                 // a folder opens as a whole, not its last file
                 t.SavedPath = t.Folder != null && e.Path != null && System.IO.Path.GetRelativePath(_s.Folder, e.Path) is var rel && !rel.StartsWith("..") && !System.IO.Path.IsPathRooted(rel)
                     ? System.IO.Path.Combine(_s.Folder, rel.Split(System.IO.Path.DirectorySeparatorChar)[0]) : e.Path;
@@ -409,6 +425,7 @@ public sealed partial class MainWindow : Window
 
     private void Finish(Transfer t, TState state, string? msg)
     {
+        if (!t.Active) return; // the core also reports the end of a share the user already ended here
         HideSlowNotice();
         _notices?.Remove(t.Share);
         EndBlitz();
@@ -420,6 +437,7 @@ public sealed partial class MainWindow : Window
         }
         t.State = state;
         t.EndedMs = _clock.ElapsedMilliseconds;
+        Remember(t, msg);
         if (_focus == t && _route is Route.Transfer or Route.Waiting or Route.Request)
         {
             if (state == TState.Done) Go(Route.Done, t);
@@ -433,6 +451,7 @@ public sealed partial class MainWindow : Window
     private void Back()
     {
         if (_route == Route.Home) return;
+        if (_route == Route.Activity && _past != null) { ShowPast(false); return; }
         if (_route == Route.Devices) _core.Scan(false);
         Go(Route.Home);
     }
@@ -481,7 +500,14 @@ public sealed partial class MainWindow : Window
         ShowSheet(sheet);
         Headline.Visibility = sheet ? Visibility.Collapsed : Visibility.Visible;
         Actions.Visibility = sheet ? Visibility.Collapsed : Visibility.Visible;
-        if (sheet) { _sheetSig = ""; RenderSheet(); }
+        Footer.Padding = new Thickness(26, 0, 26, sheet ? 11 : 24); // just one line there: down to the edge
+        if (sheet)
+        {
+            ShowPast(false);
+            _sheetSig = "";
+            RenderSheet();
+            SheetList.ChangeView(null, 0, null, disableAnimation: true);
+        }
         RenderFooter(fresh: true);
         RenderDock();
     }
@@ -577,15 +603,13 @@ public sealed partial class MainWindow : Window
             case Route.Activity:
             {
                 var a = _transfers.Count(t => t.Active);
-                p = _transfers.Count == 0 ? "Nothing yet" : $"{a} running · {_transfers.Count - a} finished";
+                var ended = _history.Shares.Count;
+                p = a + ended == 0 ? "Nothing yet" : $"{a} running · {ended} finished";
                 break;
             }
             case Route.Settings:
                 if (fresh) _settingsPage = "main";
                 p = $"Drift {Shell.Updates.Version ?? "dev"} · works with Quick Share";
-                if (Shell.Updates.Available is { } upd) acts.Add(Pill($"Update to {upd}", true, () => _ = UpdateNow()));
-                // the core's log, for a problem report (it restarts with Drift: this session only)
-                acts.Add(Pill("Show log", false, () => Launch("explorer.exe", $"/select,\"{System.IO.Path.Combine(Shell.DataDir.Path, "core.log")}\"")));
                 break;
         }
         Headline.Text = h;
@@ -606,7 +630,8 @@ public sealed partial class MainWindow : Window
             foreach (var b in acts) Actions.Children.Add(b);
             // Removing the focused button would push focus (and its rectangle) onto the title bar.
             // Keep focus in the footer, and only show a focus ring if the keyboard was in use.
-            var first = _route == Route.Home ? _send?.Main : acts.FirstOrDefault();
+            // (On a sheet that's Back: left alone, focus lands in Settings' Name box and scrolls to it.)
+            var first = _route == Route.Home ? _send?.Main : _route is Route.Activity or Route.Settings ? BackButton : acts.FirstOrDefault();
             if (root != null) first?.Focus(keyboard ? FocusState.Keyboard : FocusState.Pointer);
         }
         if (fresh) Rise(Footer);
@@ -834,6 +859,19 @@ public sealed partial class MainWindow : Window
             Ease(v, "Opacity", v.Opacity, 0, 200);
             _sheetTimer = Once(200, () => { if (!_sheetShown) Sheet.Visibility = Visibility.Collapsed; });
         }
+    }
+
+    private void OnSheetScrolled(object? sender, ScrollViewerViewChangedEventArgs e) => FadeSheet();
+    private void OnSheetSized(object sender, SizeChangedEventArgs e) => FadeSheet();
+    private void FadeSheet()
+    {
+        SheetFade.Background ??= new LinearGradientBrush
+        {
+            StartPoint = new(0, 0), EndPoint = new(0, 1),
+            GradientStops = { new() { Color = Color.FromArgb(0, D.Bg.R, D.Bg.G, D.Bg.B), Offset = 0 }, new() { Color = D.Bg, Offset = 1 } },
+        };
+        var s = _past != null ? PastPage : SheetList;
+        SheetFade.Opacity = Math.Clamp((s.ScrollableHeight - s.VerticalOffset) / 28, 0, 1); // gone at the very end
     }
 
     // ---- DOM-transition equivalents on the compositor
@@ -1200,45 +1238,10 @@ public sealed partial class MainWindow : Window
     private string _sheetSig = "";
     /// Settings shows its list, or one of its cards ("trusted").
     private string _settingsPage = "main";
-    private readonly Dictionary<Transfer, TextBlock> _activityStatus = new();
 
     private void RenderSheet()
     {
-        if (_route == Route.Activity)
-        {
-            // the sheet's name leads the signature: an empty Activity must never look "unchanged"
-            // (it used to leave Settings on screen when nothing had been transferred yet)
-            var sig = "activity|" + string.Join("|", _transfers.Select(t => $"{t.GetHashCode()}:{t.State}"));
-            if (sig == _sheetSig)
-            {
-                foreach (var (t, tb) in _activityStatus) tb.Text = Status(t);
-                return;
-            }
-            _sheetSig = sig;
-            _activityStatus.Clear();
-            SheetBody.Children.Clear();
-            if (_transfers.Count == 0)
-            {
-                SheetBody.Children.Add(new TextBlock { Text = "Nothing yet. Things you send and receive show up here.", Foreground = Brush(D.Grey1), FontSize = 13, Margin = new Thickness(8, 20, 8, 0), TextWrapping = TextWrapping.Wrap, FontFamily = (FontFamily)Application.Current.Resources["DriftText"] });
-                return;
-            }
-            foreach (var t in _transfers)
-            {
-                var status = new TextBlock { Text = Status(t), FontFamily = (FontFamily)Application.Current.Resources["DriftMono"], FontSize = 10.5, Foreground = Brush(D.Grey1), VerticalAlignment = VerticalAlignment.Center, CharacterSpacing = 40 };
-                _activityStatus[t] = status;
-                var row = Row(t.State == TState.Done ? DoneIcon() : new Ellipse { Width = 13, Height = 13, Stroke = Brush(D.Grey1), StrokeThickness = 1 },
-                    t.Title, $"{(t.Incoming ? "From" : "To")} {t.Peer} · {Mb(t.Size)}", status);
-                var target = t;
-                row.Click += (_, _) =>
-                {
-                    if (target.State == TState.Xfer) Go(Route.Transfer, target);
-                    else if (target.State == TState.Request) Go(Route.Request, target);
-                    else if (target.State is TState.Waiting or TState.Connecting) Go(Route.Waiting, target);
-                    else if (target.SavedPath != null) Launch(target.SavedPath);
-                };
-                SheetBody.Children.Add(row);
-            }
-        }
+        if (_route == Route.Activity) RenderActivity();
         else if (_route == Route.Settings && _settingsPage == "trusted")
         {
             // Trusted devices open as their own card, so the settings list never grows with them.
@@ -1257,6 +1260,8 @@ public sealed partial class MainWindow : Window
         else if (_route == Route.Settings)
         {
             SheetBody.Children.Clear();
+            if (Shell.Updates.Available is { } upd)
+                SheetBody.Children.Add(Setting("Update", Pill($"Update to {upd}", true, () => _ = UpdateNow()), "Drift restarts when it's done."));
             var name = new TextBox { Text = _s.Name, MaxLength = 24, FontFamily = (FontFamily)Application.Current.Resources["DriftText"], FontSize = 13, Background = Brush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0, 0, 0, 1), BorderBrush = Brush(D.Grey2), Foreground = Brush(D.Fg), Padding = new Thickness(0, 4, 0, 4) };
             void Commit() { var v = name.Text.Trim(); if (v.Length > 0 && v != _s.Name) { _s.Name = v; SaveSettings(); _core.Configure(_s.Name, _s.Folder); RenderSheet(); RenderFooter(false); } }
             name.LostFocus += (_, _) => Commit();
@@ -1304,13 +1309,15 @@ public sealed partial class MainWindow : Window
                 SaveSettings();
                 UpdateTray();
             }), "Keeps Drift running and ready to receive after you close the window."));
+            // the core's log, for a problem report (it restarts with Drift: this session only)
+            SheetBody.Children.Add(Setting("Log", Pill("Show log", false, () => Launch("explorer.exe", $"/select,\"{System.IO.Path.Combine(Shell.DataDir.Path, "core.log")}\"")), "What Drift did since it started, for reporting a problem."));
         }
     }
 
     private bool _wfdResetting;
 
     /// Forget every Wi-Fi Direct pairing (and the device ids Drift remembered, p2p-devices.txt), so the
-    /// next direct link pairs from scratch. Windows' lookup of Wi-Fi Direct devices takes ~10 s.
+    /// next direct link pairs from scratch. Windows' lookup of Wi-Fi Direct devices takes ~20 s.
     private async Task ResetWifiDirect(Button b)
     {
         if (_wfdResetting) return;
@@ -1319,14 +1326,22 @@ public sealed partial class MainWindow : Window
         var n = 0;
         try
         {
+            // Windows' own query leaves out devices that aren't there right now, and a phone only is while it hosts
+            // a link: ask for all of them.
+            const string present = "System.Devices.Aep.IsPresent";
             var sel = Windows.Devices.WiFiDirect.WiFiDirectDevice.GetDeviceSelector(Windows.Devices.WiFiDirect.WiFiDirectDeviceSelectorType.AssociationEndpoint)
+                .Replace($" AND {present}:=System.StructuredQueryType.Boolean#True", "")
                 + " AND System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#True";
-            foreach (var d in await Windows.Devices.Enumeration.DeviceInformation.FindAllAsync(sel))
+            // One that isn't there may be a TV or a printer: only names Drift knows.
+            var ids = System.IO.Path.Combine(Shell.DataDir.Path, "p2p-devices.txt");
+            var known = _history.Shares.Select(p => p.Peer).ToHashSet();
+            if (System.IO.File.Exists(ids)) known.UnionWith(System.IO.File.ReadLines(ids).Select(l => l.Split('\t')[0]));
+            foreach (var d in await Windows.Devices.Enumeration.DeviceInformation.FindAllAsync(sel, [present], Windows.Devices.Enumeration.DeviceInformationKind.AssociationEndpoint))
             {
+                if (!known.Contains(d.Name) && !(d.Properties.TryGetValue(present, out var here) && here is true)) continue;
                 var r = await d.Pairing.UnpairAsync();
                 if (r.Status == Windows.Devices.Enumeration.DeviceUnpairingResultStatus.Unpaired) n++;
             }
-            var ids = System.IO.Path.Combine(Shell.DataDir.Path, "p2p-devices.txt");
             if (System.IO.File.Exists(ids)) System.IO.File.Delete(ids);
             ShowNotice(n == 0 ? "Wi-Fi Direct was already clear" : $"Forgot {n} Wi-Fi Direct pairing{(n == 1 ? "" : "s")}", "The phone asks once to connect next time.", 5000);
         }
@@ -1357,20 +1372,20 @@ public sealed partial class MainWindow : Window
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         if (icon is FrameworkElement fe) fe.VerticalAlignment = VerticalAlignment.Center;
         g.Children.Add(icon);
-        var texts = new StackPanel { Spacing = 1 };
-        texts.Children.Add(new TextBlock { Text = title, FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.Medium, Foreground = Brush(D.Fg), TextTrimming = TextTrimming.CharacterEllipsis, FontFamily = (FontFamily)Application.Current.Resources["DriftText"] });
-        texts.Children.Add(new TextBlock { Text = sub, FontSize = 11.5, Foreground = Brush(D.Grey1), TextTrimming = TextTrimming.CharacterEllipsis, FontFamily = (FontFamily)Application.Current.Resources["DriftText"] });
+        var texts = TwoLines(title, sub);
         Grid.SetColumn(texts, 1);
         g.Children.Add(texts);
         Grid.SetColumn((FrameworkElement)right, 2);
         g.Children.Add(right);
-        return new Button
+        var b = new Button
         {
             Style = Bare,
             Content = g, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
             Background = Brush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0, 0, 0, 1), BorderBrush = Brush(D.Grey2),
             CornerRadius = new CornerRadius(0), Padding = new Thickness(8, 11, 8, 11),
         };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(b, $"{title}, {sub}");
+        return b;
     }
 
     private TrustedDevice[] _trustedDevices = [];
@@ -1538,7 +1553,7 @@ public sealed partial class MainWindow : Window
     {
         if (_transfers.Any(t => t.Active)) { ShowNotice("Finish the transfer first", "Then update from Settings.", 5000); return; }
         ShowNotice("Updating Drift", "Downloading. Drift restarts when it's done.");
-        if (!await Shell.Updates.Install()) ShowNotice("Couldn't update", "Check your connection and try again.", 6000);
+        if (!await Shell.Updates.Install(_history.Flush)) ShowNotice("Couldn't update", "Check your connection and try again.", 6000);
     }
 
     private void Quit()

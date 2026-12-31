@@ -27,10 +27,17 @@
         </Canvas>
 
         <!-- Activity / Settings sheet. -->
-        <ScrollViewer x:Name="Sheet" Margin="0,48,0,44" Padding="18,4,18,8" Visibility="Collapsed"
-                      HorizontalScrollMode="Disabled" VerticalScrollBarVisibility="Auto">
-            <StackPanel x:Name="SheetBody" />
-        </ScrollViewer>
+        <Grid x:Name="Sheet" Margin="0,48,0,44" Visibility="Collapsed">
+            <ScrollViewer x:Name="SheetList" ViewChanged="OnSheetScrolled" SizeChanged="OnSheetSized" Padding="18,4,18,8" HorizontalScrollMode="Disabled" VerticalScrollBarVisibility="Auto">
+                <StackPanel x:Name="SheetBody" SizeChanged="OnSheetSized" />
+            </ScrollViewer>
+            <!-- one finished share, over the list (which keeps its place) -->
+            <ScrollViewer x:Name="PastPage" ViewChanged="OnSheetScrolled" SizeChanged="OnSheetSized" Padding="18,4,18,8" HorizontalScrollMode="Disabled" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+                <StackPanel x:Name="PastBody" SizeChanged="OnSheetSized" />
+            </ScrollViewer>
+            <!-- while there's more below, the list fades out above the line at the bottom -->
+            <Border x:Name="SheetFade" Height="28" VerticalAlignment="Bottom" Margin="0,0,14,0" IsHitTestVisible="False" Opacity="0" />
+        </Grid>
 
         <!-- Title bar: back (off home), mark or screen name, live meta, Activity, Settings, window glyphs. -->
         <Grid x:Name="Bar" Height="48" VerticalAlignment="Top" Padding="14,0,4.5,0" UseLayoutRounding="False">

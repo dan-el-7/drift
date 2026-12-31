@@ -16,7 +16,7 @@ public sealed record TrustedDevice(string Id, string Name, bool Auto);
 public sealed record CoreEvent
 {
     /// ready | warning | device_found | device_lost | incoming | waiting | accepted | medium |
-    /// progress | saved | text | done
+    /// progress | file | saved | text | done
     public string T { get; init; } = "";
     public ulong Share { get; init; }
     public string? Id { get; init; }
@@ -42,6 +42,10 @@ public sealed record CoreEvent
     public long Total { get; init; }
     public double Bps { get; init; }
     public string? Path { get; init; }
+    /// file, saved: which file of the share
+    public int Index { get; init; }
+    /// file (outgoing): sent (it left this PC) | saved (the other Drift confirmed it)
+    public string? State { get; init; }
     public string? Text { get; init; }
     /// warning: one line under the title (the notice card)
     public string? Detail { get; init; }

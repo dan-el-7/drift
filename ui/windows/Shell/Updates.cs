@@ -50,13 +50,15 @@ public static class Updates
         }
     }
 
-    /// The user chose to update: download it, then install and start the new version.
-    public static async Task<bool> Install()
+    /// The user chose to update: download it, then install and start the new version. `leaving` runs right
+    /// before Drift exits (that skips the window's own closing).
+    public static async Task<bool> Install(Action leaving)
     {
         if (_mgr is not { } m || _found is not { } info) return false;
         try
         {
             await m.DownloadUpdatesAsync(info);
+            leaving();
             m.ApplyUpdatesAndRestart(info.TargetFullRelease);
             return true;
         }

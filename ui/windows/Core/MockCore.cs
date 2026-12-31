@@ -14,9 +14,10 @@ public sealed class MockCore : ICore
         public ulong Id;
         public string Direction = "incoming";
         public long Total, Done;
+        public FileInfo[] Files = [];
+        public int Ended; // files that got across
         public double T;
         public bool Running, Upgraded;
-        public string? SavePath;
         public double AcceptIn = -1; // outgoing: phone accepts after this many seconds
     }
 
@@ -78,9 +79,14 @@ public sealed class MockCore : ICore
                 var rate = (s.Upgraded ? 33.9e6 : 0.2e6) * (0.92 + 0.16 * Random.Shared.NextDouble());
                 s.Done = Math.Min(s.Total, s.Done + (long)(rate * dt));
                 outbox.Add(new { t = "progress", share = s.Id, done = s.Done, total = s.Total, bps = rate });
+                while (s.Ended < s.Files.Length && s.Done >= s.Files.Take(s.Ended + 1).Sum(f => f.Size))
+                {
+                    var i = s.Ended++;
+                    if (s.Direction == "incoming") outbox.Add(new { t = "saved", share = s.Id, index = i, path = Path.Combine(_dir, s.Files[i].Name), done = s.Files[i].Size });
+                    else outbox.Add(new { t = "file", share = s.Id, index = i, state = "sent" });
+                }
                 if (s.Done >= s.Total)
                 {
-                    if (s.SavePath != null) outbox.Add(new { t = "saved", share = s.Id, path = s.SavePath, done = s.Total });
                     outbox.Add(new { t = "done", share = s.Id, outcome = "completed" });
                     _sims.Remove(s);
                 }
@@ -105,7 +111,7 @@ public sealed class MockCore : ICore
         var files = kind == 2
             ? Enumerable.Range(0, 24).Select(i => new FileInfo($"IMG_{4100 + i}.jpg", 38_000_000)).ToArray()
             : [new FileInfo("IMG_20261114_0932.jpg", 148_000_000)];
-        lock (_lock) _sims.Add(new Sim { Id = id, Total = files.Sum(f => f.Size), SavePath = Path.Combine(_dir, files.Length == 1 ? files[0].Name : "") });
+        lock (_lock) _sims.Add(new Sim { Id = id, Total = files.Sum(f => f.Size), Files = files });
         Emit(new { t = "incoming", share = id, from = "Dan's phone", kind = "phone", pin = Pin(), files, direction = "incoming" });
     }
 
@@ -155,7 +161,7 @@ public sealed class MockCore : ICore
         _ = Task.Run(async () =>
         {
             await Task.Delay(600, _stop.Token);
-            lock (_lock) _sims.Add(new Sim { Id = id, Direction = "outgoing", Total = Math.Max(1, files.Sum(f => f.Size)), AcceptIn = 2.2 });
+            lock (_lock) _sims.Add(new Sim { Id = id, Direction = "outgoing", Files = files, Total = Math.Max(1, files.Sum(f => f.Size)), AcceptIn = 2.2 });
             Emit(new { t = "waiting", share = id, pin = Pin(), files, direction = "outgoing", name = dev.name ?? "Phone" });
         });
     }
@@ -183,7 +189,7 @@ public sealed class MockCore : ICore
         var id = Interlocked.Increment(ref _next) - 1;
         var files = new[] { new FileInfo("Notes from Asha.pdf", 4_200_000) };
         bool trusted;
-        lock (_lock) { _driftPeers[id] = "Redmi Note 12 Pro 5G"; trusted = _trusted.Any(d => d.name == "Redmi Note 12 Pro 5G"); _sims.Add(new Sim { Id = id, Total = files[0].Size, SavePath = Path.Combine(_dir, files[0].Name), Running = trusted }); }
+        lock (_lock) { _driftPeers[id] = "Redmi Note 12 Pro 5G"; trusted = _trusted.Any(d => d.name == "Redmi Note 12 Pro 5G"); _sims.Add(new Sim { Id = id, Total = files[0].Size, Files = files, Running = trusted }); }
         Emit(new { t = "incoming", share = id, from = "Redmi Note 12 Pro 5G", kind = "phone", pin = Pin(), files, direction = "incoming", drift = true, trusted, auto = trusted });
         if (trusted) Emit(new { t = "accepted", share = id, direction = "incoming" });
     }

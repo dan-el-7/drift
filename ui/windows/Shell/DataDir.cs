@@ -5,12 +5,17 @@ namespace Drift.Shell;
 /// settings folder for an existing install, and portable/dev runs never get in its way.
 public static class DataDir
 {
-    public static string Path { get; } = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Drift");
+    /// Dev: DRIFT_DATA_DIR keeps a test's files apart from the user's.
+    private static readonly string? Dev = Environment.GetEnvironmentVariable("DRIFT_DATA_DIR") is { Length: > 0 } d ? d : null;
+    public static bool Overridden => Dev != null;
+
+    public static string Path { get; } = Dev ?? System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Drift");
 
     /// One-time move from the old location (%LocalAppData%\Drift, before 0.1.0 installers).
     /// Only Drift's own files are touched; an install there (Update.exe) is left alone.
     public static void Migrate()
     {
+        if (Overridden) return;
         try
         {
             var old = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Drift");
