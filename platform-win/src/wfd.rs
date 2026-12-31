@@ -80,59 +80,8 @@ pub async fn join_group(device_name: &str, pin: &str, timeout: Duration) -> Resu
             }
         }
     }
-    // Paired before: connect straight away, no discovery (the phone re-admits its saved group's member
-    // without asking). FindAllAsync runs a 10 s discovery scan even for paired entries, so use a
-    // watcher: paired endpoints come from Windows' store as soon as it starts.
-    if !device_name.is_empty() && std::env::var_os("DRIFT_WFD_UNPAIR").is_none() {
-        let aep = HSTRING::from(format!(
-            "{} AND System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#True",
-            WiFiDirectDevice::GetDeviceSelector2(WiFiDirectDeviceSelectorType::AssociationEndpoint)?
-        ));
-        let pw = DeviceInformation::CreateWatcherAqsFilter(&aep)?;
-        let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<(String, HSTRING)>();
-        let ptx2 = ptx.clone();
-        pw.Added(&TypedEventHandler::new(move |_: windows::core::Ref<DeviceWatcher>, info: windows::core::Ref<DeviceInformation>| {
-            if let Some(i) = info.as_ref() {
-                let _ = ptx.send((i.Name()?.to_string(), i.Id()?));
-            }
-            Ok(())
-        }))?;
-        // enumeration of what's stored is done: no paired match means pair below
-        pw.EnumerationCompleted(&TypedEventHandler::new(move |_: windows::core::Ref<DeviceWatcher>, _: windows::core::Ref<windows::core::IInspectable>| {
-            let _ = ptx2.send((String::new(), HSTRING::new()));
-            Ok(())
-        }))?;
-        pw.Start()?;
-        let hit = tokio::time::timeout(Duration::from_secs(12), async {
-            while let Some((name, id)) = prx.recv().await {
-                if id.is_empty() {
-                    return None;
-                }
-                tracing::info!("[wfd] paired P2P device {name:?}");
-                if name.eq_ignore_ascii_case(device_name) {
-                    return Some((name, id));
-                }
-            }
-            None
-        })
-        .await
-        .ok()
-        .flatten();
-        let _ = pw.Stop();
-        mark(&format!("paired lookup: {}", if hit.is_some() { "found" } else { "none" }));
-        if let Some((name, id)) = hit {
-            let t = std::time::Instant::now();
-            match tokio::time::timeout(Duration::from_secs(20), open_device(&id)).await {
-                Ok(Ok(link)) => {
-                    tracing::info!("[wfd] reconnected to paired {name:?} in {:?}", t.elapsed());
-                    remember_id(device_name, &id);
-                    return Ok(link);
-                }
-                Ok(Err(e)) => tracing::info!("[wfd] paired reconnect failed after {:?}: {e:#}", t.elapsed()),
-                Err(_) => tracing::info!("[wfd] paired reconnect timed out"),
-            }
-        }
-    }
+    // One search for paired and new devices alike: Windows takes 10 s for either, so asking for the paired
+    // ones first and then for all cost 20 s.
     let selector = WiFiDirectDevice::GetDeviceSelector2(WiFiDirectDeviceSelectorType::AssociationEndpoint)?;
     let watcher = DeviceInformation::CreateWatcherAqsFilter(&selector)?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DeviceInformation>();
@@ -160,6 +109,8 @@ pub async fn join_group(device_name: &str, pin: &str, timeout: Duration) -> Resu
     mark("search done");
     let mut info = found.ok().flatten().with_context(|| format!("phone P2P device {device_name:?} not found"))?;
     let id = info.Id()?;
+    // (This copy can claim an old pairing isn't there. Asking again by id would tell, but costs another 10 s
+    // scan; pairing then just says AlreadyPaired, handled below.)
 
     // Probe: DRIFT_WFD_UNPAIR=1 drops any pairing (Windows can report AlreadyPaired for a stale one it can't open).
     if std::env::var_os("DRIFT_WFD_UNPAIR").is_some() {
@@ -171,8 +122,11 @@ pub async fn join_group(device_name: &str, pin: &str, timeout: Duration) -> Resu
     // Reuse an existing pairing first: if it works, the phone's prompt only appears once.
     if info.Pairing()?.IsPaired()? {
         tracing::info!("[wfd] already paired with {:?}, trying to connect without re-pairing", info.Name()?);
-        match tokio::time::timeout(Duration::from_secs(12), open_device(&id)).await {
-            Ok(Ok(link)) => return Ok(link),
+        match tokio::time::timeout(Duration::from_secs(20), open_device(&id)).await {
+            Ok(Ok(link)) => {
+                remember_id(device_name, &id);
+                return Ok(link);
+            }
             Ok(Err(e)) => tracing::info!("[wfd] reuse failed: {e:#}"),
             Err(_) => tracing::info!("[wfd] reuse timed out"),
         }
@@ -338,7 +292,9 @@ async fn open_known_racing(id: &HSTRING, limit: Duration) -> Result<(ClientLink,
             Some(Err(e)) => {
                 tracing::info!("[wfd] open try {n} failed after {:?}: {e:#}", t.elapsed());
                 last_err = e;
-                tokio::time::sleep(Duration::from_millis(400)).await; // a moment for the radio
+                // a moment for the radio; once the phone was seen, the link comes up within a second or so and
+                // every open until then fails on the spot: ask often
+                tokio::time::sleep(Duration::from_millis(if seen { 80 } else { 400 })).await;
             }
             None => {}
         }
