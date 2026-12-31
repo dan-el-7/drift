@@ -1,6 +1,6 @@
 # Drift
 
-Quick Share for Windows, made to be quick.
+Quick Share for Windows and Linux, made to be quick.
 
 Drift sends files between your PC and any Android phone using Google's Quick Share protocol, so it works with the share sheet you already have. When both sides run Drift, it skips your Wi-Fi network and opens a direct link between the two devices instead, which in my tests runs at whatever the radio can carry (50–60 MB/s on 5 GHz).
 
@@ -11,6 +11,11 @@ Drift sends files between your PC and any Android phone using Google's Quick Sha
 Grab the latest build from [Releases](https://github.com/dan-el-7/drift/releases/latest).
 
 - **Windows 10 or 11 (64-bit):** run `Drift-win-Setup.exe`. It isn't code-signed yet, so SmartScreen will warn you. Click **More info → Run anyway**.
+- **Linux (64-bit):** run this. It installs the app as a Flatpak, plus a small helper for the direct link (it asks for your password; add `-s -- --no-direct` after `sh` to skip it). The same command updates Drift.
+
+  ```sh
+  curl -fsSL https://driftshare.pages.dev/install.sh | sh
+  ```
 - **Android 12 or newer (optional):** install `Drift-android.apk` and allow installs from your browser or file manager when asked. You don't need it to receive from a phone, since stock Quick Share talks to Drift fine. It's what turns on the fast direct link.
 
 ## Using it
@@ -22,7 +27,7 @@ Grab the latest build from [Releases](https://github.com/dan-el-7/drift/releases
 
 If something gets stuck, Settings has **Restart Bluetooth** (on the PC) and a Wi-Fi Direct **Reset pairing** (on both). Turning Bluetooth off and on fixes most of the rest.
 
-Quit Google's own Quick Share app on the PC while using Drift, or phones may find it instead.
+On Windows, quit Google's own Quick Share app while using Drift, or phones may find it instead.
 
 ## If something goes wrong
 
@@ -34,7 +39,7 @@ Drift keeps the logs of the current session and the three before it (`core.log`,
 Copy-Item "$env:APPDATA\Drift\core.log" "$HOME\Desktop\drift-pc.log"
 ```
 
-**Android**: Settings, then **Share log** at the bottom.
+**Linux** and **Android**: Settings, then **Show log** or **Share log** at the bottom.
 
 Open an [issue](https://github.com/dan-el-7/drift/issues) with what you did and attach the logs. They include your device names and local IP addresses, so look them over before posting.
 
@@ -45,6 +50,7 @@ You'll need Rust (stable), the .NET 10 SDK and, for the phone app, Android Studi
 ```sh
 cargo build --release -p drift-ffi                     # the core
 dotnet build ui/windows -c Release -p:Platform=x64      # the Windows app; copy target/release/drift_ffi.dll next to Drift.exe
+cargo build --release -p drift-linux                   # the Linux app (needs GTK 4.16 and libadwaita)
 cd android && ./gradlew assembleDebug                   # the Android app (builds the core through cargo-ndk)
 ```
 
