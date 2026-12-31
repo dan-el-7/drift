@@ -27,7 +27,9 @@ for f in sorted(p for p in site.rglob("*") if p.is_file()):
     if path == "_headers" or path == "repo/.lock" or path.startswith(("repo/tmp/", "repo/state/")):
         continue  # the rules go with the deployment; the rest is only for building
     data = base64.b64encode(f.read_bytes()).decode()
-    key = hashlib.sha256((data + f.suffix[1:]).encode()).hexdigest()[:32]
+    # what's under these names never changes, so the name can be the key (and needn't be handed over)
+    fixed = path.startswith(("repo/objects/", "repo/deltas/"))
+    key = hashlib.sha256((path if fixed else data + f.suffix[1:]).encode()).hexdigest()[:32]
     manifest["/" + path] = key
     kind = mimetypes.guess_type(path)[0] or "application/octet-stream"
     files[key] = {"key": key, "value": data, "metadata": {"contentType": kind}, "base64": True}
@@ -45,11 +47,13 @@ for key in missing + [None]:
         size += len(files[key]["value"])
 call("upsert-hashes", {"hashes": list(files)})
 out.write_text(json.dumps(manifest))
-# To hand over by hand: grouped by folder, and a fingerprint of "path hash" lines, sorted, to check the copy with.
+# To hand over by hand: grouped by folder, "name key", or just "name" where the key is sha256(path without the first /),
+# 32 digits. And a fingerprint of all "path key" lines, sorted, to check the copy with.
 folders = {}
 for path, key in manifest.items():
     folder, _, name = path.rpartition("/")
-    folders.setdefault(folder, []).append(f"{name} {key}")
+    fixed = path.startswith(("/repo/objects/", "/repo/deltas/"))
+    folders.setdefault(folder, []).append(name if fixed else f"{name} {key}")
 print(json.dumps(folders, separators=(",", ":")))
 print(hashlib.sha256("\n".join(sorted(f"{p} {k}" for p, k in manifest.items())).encode()).hexdigest())
 print(f"{len(manifest)} files, {len(missing)} new")

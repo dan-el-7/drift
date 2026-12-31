@@ -1,4 +1,4 @@
-//! What Drift asks of the desktop: start at sign-in, turn Bluetooth off and on.
+//! What Drift asks of the desktop: start at sign-in, turn Bluetooth off and on, install its own helper.
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -54,6 +54,52 @@ pub async fn restart_bluetooth() -> Result<bool, glib::Error> {
         r?;
     }
     Ok(!adapters.is_empty())
+}
+
+/// The Direct helper's files that came with this Drift, as the system outside the sandbox sees them.
+fn helper_files() -> Option<PathBuf> {
+    app_path(&std::fs::read_to_string("/.flatpak-info").ok()?).map(|p| p.join("share/drift-direct")).filter(|_| Path::new("/app/share/drift-direct/setup.sh").exists())
+}
+
+fn app_path(info: &str) -> Option<PathBuf> {
+    info.lines().find_map(|l| l.strip_prefix("app-path=")).map(PathBuf::from)
+}
+
+/// How asking for the helper's setup went.
+#[derive(Debug, PartialEq)]
+pub enum Setup {
+    Done,
+    /// The password window was closed.
+    Cancelled,
+    Failed,
+    /// This Drift didn't bring the helper (not the Flatpak): install.sh has it.
+    NotHere,
+}
+
+/// Runs the helper's setup.sh as root, outside the sandbox: `install`, or `open` to let phones through the firewall. The
+/// desktop asks for the password.
+pub async fn helper_setup(what: &str) -> Setup {
+    let Some(files) = helper_files() else { return Setup::NotHere };
+    let setup = files.join("setup.sh");
+    let args = ["flatpak-spawn", "--host", "pkexec", "/bin/sh"].map(std::ffi::OsStr::new);
+    let argv: Vec<&std::ffi::OsStr> = args.into_iter().chain([setup.as_os_str(), what.as_ref()]).collect();
+    let run = async {
+        let p = gio::Subprocess::newv(&argv, gio::SubprocessFlags::NONE)?;
+        p.wait_future().await?;
+        Ok::<_, glib::Error>(if p.has_exited() { p.exit_status() } else { -1 })
+    };
+    match run.await {
+        Ok(0) => Setup::Done,
+        Ok(126) => Setup::Cancelled, // pkexec: dismissed
+        Ok(code) => {
+            eprintln!("drift: the helper's setup ended with {code}");
+            Setup::Failed
+        }
+        Err(e) => {
+            eprintln!("drift: the helper's setup didn't start: {e}");
+            Setup::Failed
+        }
+    }
 }
 
 fn autostart_file() -> PathBuf {
@@ -114,6 +160,13 @@ mod tests {
         assert_eq!(a[0].0, "/org/bluez/hci0");
         assert_eq!(a[0].1.lookup::<String>("Alias").unwrap().as_deref(), Some("My PC"));
         assert_eq!(a[0].1.lookup::<bool>("Powered").unwrap(), Some(true));
+    }
+
+    #[test]
+    fn the_apps_folder_outside_the_sandbox() {
+        let info = "[Application]\nname=x\n\n[Instance]\ninstance-id=1\napp-path=/home/a b/.local/share/flatpak/app/x/files\nruntime-path=/y\n";
+        assert_eq!(app_path(info), Some(PathBuf::from("/home/a b/.local/share/flatpak/app/x/files")));
+        assert_eq!(app_path("[Instance]\n"), None);
     }
 
     #[test]

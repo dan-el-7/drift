@@ -5,8 +5,8 @@
 #   … | sh -s -- --no-direct     only the app, without the Wi-Fi Direct helper (no password needed)
 #   … | sh -s -- --uninstall     takes both out again; --purge removes settings and trusted devices too
 #
-# The app is a Flatpak, installed for you only. The helper is a small system service that joins a phone's direct
-# Wi-Fi link; it needs your password once.
+# The app is a Flatpak, installed for you only. The helper comes with it: a small system service that joins a phone's
+# direct Wi-Fi link. Setting it up needs your password once; Settings > Connection in Drift does it too.
 set -eu
 
 ID=io.github.dan_el_7.Drift
@@ -67,12 +67,9 @@ install_app() {
 }
 
 install_helper() {
-  F=drift-direct-linux-$ARCH.tar.gz
-  fetch "$F" "$TMP/$F"
-  fetch "$F.sha256" "$TMP/$F.sha256"
-  (cd "$TMP" && sha256sum -c --quiet "$F.sha256") || die "the helper's checksum doesn't match, so it wasn't installed"
-  tar -xzf "$TMP/$F" -C "$TMP"
-  if cmp -s "$TMP/drift-direct/drift-direct" /usr/local/libexec/drift-direct && cmp -s "$TMP/drift-direct/setup.sh" $SETUP; then
+  FILES=$(flatpak info --user --show-location $ID)/files/share/drift-direct # it comes with the app
+  [ -r "$FILES/setup.sh" ] || die "this Drift came without the helper"
+  if cmp -s "$FILES/drift-direct" /usr/local/libexec/drift-direct && cmp -s "$FILES/setup.sh" $SETUP; then
     say "The Wi-Fi Direct helper is up to date"
     D=$ID.Direct
     if have busctl && busctl --system call $D /io/github/dan_el_7/Drift/Direct "${D}1" Firewall 2>/dev/null | grep -q blocked; then
@@ -82,7 +79,7 @@ install_helper() {
     return
   fi
   say "Installing the Wi-Fi Direct helper (asks for your password). If a firewall hides phones, it lets in what Drift needs."
-  if as_root sh "$TMP/drift-direct/setup.sh" install; then return; fi
+  if as_root sh "$FILES/setup.sh" install; then return; fi
   say "The helper wasn't installed. Drift works without it, over your Wi-Fi or Bluetooth."
 }
 

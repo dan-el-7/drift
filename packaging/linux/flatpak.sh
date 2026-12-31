@@ -31,16 +31,23 @@ install -Dm644 $ID.metainfo.xml -t "$APP/files/share/metainfo"
 install -Dm644 $ID.svg -t "$APP/files/share/icons/hicolor/scalable/apps"
 install -Dm644 $ID-symbolic.svg -t "$APP/files/share/icons/hicolor/symbolic/apps"
 install -Dm644 "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/ui/windows/Assets/Fonts/OFL.txt" -t "$APP/files/share/licenses/$ID"
+# the Direct helper travels with the app, which installs it on a click (desktop.rs, helper_setup)
+HELPER=$ROOT/target/helper/x86_64-unknown-linux-musl/release/drift-direct
+helper/build.sh
+install -Dm755 "$HELPER" helper/setup.sh -t "$APP/files/share/drift-direct"
+install -m644 helper/*.conf helper/*.service helper/*.policy -t "$APP/files/share/drift-direct"
 # the listing software centres show
 run appstreamcli compose --prefix=/ --origin=flatpak --result-root=/app --data-dir=/app/share/app-info/xmls --icons-dir=/app/share/app-info/icons/flatpak --components=$ID /app >/dev/null || run appstreamcli compose --help | head -40
 if grep -rlaF "$HOME" "$APP/files"; then echo "this machine's paths are in the files above" >&2; exit 1; fi
 
 # Bluetooth: BlueZ for finding phones, kernel sockets for talking to them.
 # Drift.Direct is the optional Wi-Fi Direct helper (helper/): without it, nothing answers.
+# org.freedesktop.Flatpak: to run that helper's setup outside the sandbox (pkexec asks for the password). This opens
+# the sandbox, and Flathub wouldn't take it: to submit there, drop it and go back to the command to copy.
 flatpak build-finish "$APP" --command=drift-gtk \
   --share=network --share=ipc --socket=wayland --socket=fallback-x11 --device=dri \
   --allow=bluetooth --system-talk-name=org.bluez \
-  --system-talk-name=$ID.Direct \
+  --system-talk-name=$ID.Direct --talk-name=org.freedesktop.Flatpak \
   --filesystem=xdg-download
 flatpak build-export "$WORK/repo" "$APP" stable
 flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo "$WORK/repo" "$OUT" $ID stable

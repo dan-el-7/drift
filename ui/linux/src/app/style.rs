@@ -102,10 +102,13 @@ button.glyph:active, button.winglyph:active { background: alpha(currentColor, 0.
 button.winglyph.min { margin-right: -2px; }
 button.back { color: $fg; }
 
-button.dpill { min-height: 35px; padding: 0 17px; border: 1px solid $g1; border-radius: 18.5px; font-size: 13px; font-weight: 500; color: $fg; transition: transform 120ms ease-out; }
+/* Outlines are one pixel: on a curve that pixel is shared by two, each at half strength, which looks thin and broken
+   beside the straight parts (worst at 100 %). Half a pixel of the same colour inside fills it up (outside, it shows as a
+   notch where the curve touches the edge). */
+button.dpill { min-height: 35px; padding: 0 17px; border: 1px solid $g1; box-shadow: inset 0 0 0 0.5px alpha($g1, 0.6); border-radius: 18.5px; font-size: 13px; font-weight: 500; color: $fg; transition: transform 120ms ease-out; }
 button.dpill:hover { border-color: $fg; }
 button.dpill:active { transform: scale(0.96); }
-button.dpill.solid { background: $fg; color: $bg; border-color: $fg; }
+button.dpill.solid { background: $fg; color: $bg; border-color: $fg; box-shadow: none; }
 button.dpill.over { color: $bg; border-color: $bg; }
 button.dpill.over.solid { background: $bg; color: $fg; }
 button.dpill:disabled { opacity: 0.35; }
@@ -118,7 +121,7 @@ button.hit { border-radius: 18.5px; }
 button.hit:hover { background: alpha($bg, 0.08); }
 button.hit.x { color: $g1; }
 button.hit.x:hover { background: alpha($fg, 0.06); }
-button.chip { min-height: 26px; padding: 0 10px 0 7px; border: 1px solid $g2; border-radius: 14px; background: $bg; font-size: 11.5px; font-weight: 500; animation: chip 420ms linear; }
+button.chip { min-height: 26px; padding: 0 10px 0 7px; border: 1px solid $g2; box-shadow: inset 0 0 0 0.5px alpha($g2, 0.6); border-radius: 14px; background: $bg; font-size: 11.5px; font-weight: 500; animation: chip 420ms linear; }
 button.chip:hover { background: mix($bg, $fg, 0.06); }
 button.link { font-size: 12px; font-weight: 500; border-radius: 4px; margin-top: 3px; text-decoration: underline; }
 button.plain { font-size: 13px; padding: 5px 9px 6px 9px; border-radius: 12px; }
@@ -135,21 +138,21 @@ button:focus-visible { outline: 2px solid $fg; outline-offset: 2px; }
 entry.name { padding: 4px 0 10px; border-bottom: 1px solid $g2; border-radius: 0; font-size: 13px; caret-color: $fg; }
 entry.name:focus-within { border-bottom-color: $fg; }
 entry.name selection { background: alpha($fg, 0.25); }
-.seg { border: 1px solid $g2; border-radius: 16px; padding: 2px; }
+.seg { border: 1px solid $g2; box-shadow: inset 0 0 0 0.5px alpha($g2, 0.6); border-radius: 16px; padding: 2px; }
 .seg button { min-height: 26px; padding: 0 12px; border-radius: 13px; font-size: 12px; font-weight: 500; color: $g1; }
 .seg button.on { background: $fg; color: $bg; }
 button.toggle { min-width: 34px; min-height: 20px; border-radius: 10px; background: $g2; transition: background 200ms; }
 button.toggle > box { min-width: 14px; min-height: 14px; margin: 0 3px; border-radius: 7px; background: $g1; transition: transform 250ms cubic-bezier(0.2, 0.75, 0.25, 1), background 200ms; }
 button.toggle.on { background: $fg; }
 button.toggle.on > box { background: $bg; transform: translateX(14px); }
-.card { border: 1px solid $g2; border-radius: 14px; }
+.card { border: 1px solid $g2; box-shadow: inset 0 0 0 0.5px alpha($g2, 0.6); border-radius: 14px; }
 .card button.mode { min-height: 52px; padding: 0 14px 0 38px; border-radius: 13px; }
 .card .sub { font-size: 11.5px; color: $g1; }
 .card button.mode:disabled { opacity: 0.4; }
 .card .line { background: $g2; min-height: 1px; }
 .card .zip { min-height: 52px; padding: 0 14px 0 38px; }
 
-.notice { border: 1px solid $g2; border-radius: 14px; background: $bg; padding: 10px 9px 10px 11px; }
+.notice { border: 1px solid $g2; box-shadow: inset 0 0 0 0.5px alpha($g2, 0.6); border-radius: 14px; background: $bg; padding: 10px 9px 10px 11px; }
 .notice .title { font-size: 12.5px; font-weight: 500; }
 .notice .detail { font-size: 11.5px; color: $g1; }
 @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }

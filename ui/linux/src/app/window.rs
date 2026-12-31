@@ -83,6 +83,8 @@ pub struct Inner {
     looked: Cell<u32>,
     /// This PC's firewall hides phones, as far as the helper can tell.
     walled: Cell<bool>,
+    /// The helper's setup is running, or asking for the password.
+    setting_up: Cell<bool>,
     tick: Cell<f64>,
     flip: Cell<bool>,
     done_run: Cell<u32>,
@@ -439,6 +441,7 @@ impl Win {
             steady: Cell::new(0.0),
             looked: Cell::new(0),
             walled: Cell::new(false),
+            setting_up: Cell::new(false),
             tick: Cell::new(0.0),
             flip: Cell::new(false),
             done_run: Cell::new(0),
@@ -697,8 +700,8 @@ impl Win {
                 if matches!(state.as_str(), "outdated" | "old") && self.st.borrow().settings.helper_told < e.newest {
                     self.st.borrow_mut().settings.helper_told = e.newest;
                     self.save();
-                    let detail = if state == "old" { "Direct is off until then. Run one command in a terminal." } else { "Direct still works. One command in a terminal updates it." };
-                    self.show_notice("Update the Direct helper", Some(detail), 0, Some(("Copy command", Rc::new(|w: &Win| w.copy_helper_command()))));
+                    let detail = if state == "old" { "Direct is off until then." } else { "Direct still works in the meantime." };
+                    self.show_notice("Update the Direct helper", Some(detail), 0, Some(("Update", Rc::new(|w: &Win| w.set_up_helper("install", None)))));
                 }
             }
             ("device_found", _) if route == Route::Devices => {
@@ -1039,7 +1042,10 @@ impl Win {
                 if st.send_text.is_none() {
                     acts.push(("Add files", &[], act(|w| w.pick_files(true))));
                 }
-                (h, if st.nodes.is_empty() { if self.looked.get() < HINT_AFTER { "Looking for nearby devices…" } else if self.walled.get() { "Your firewall blocks phones. Run the installer again" } else { "Nothing yet. Is the other device visible?" } } else { "Choose a device" }.into())
+                if st.nodes.is_empty() && self.looked.get() >= HINT_AFTER && self.walled.get() {
+                    acts.push(("Let them in", &["solid"], act(|w| w.set_up_helper("open", None))));
+                }
+                (h, if st.nodes.is_empty() { if self.looked.get() < HINT_AFTER { "Looking for nearby devices…" } else if self.walled.get() { "Your firewall blocks phones" } else { "Nothing yet. Is the other device visible?" } } else { "Choose a device" }.into())
             }
             Route::Waiting => {
                 acts.push(("Hide", &[], act(|w| w.back())));
@@ -1831,13 +1837,13 @@ impl Win {
         modes.add_overlay(&drop);
         // the helper is got or updated from the Direct line itself
         if let Some(text) = match direct.as_str() { "missing" => Some("Get it"), "old" | "outdated" => Some("Update"), _ => None } {
-            let get = button(&["bare", "link"], &label(text, &[]), &format!("{text}: copies the command that installs Direct's helper"));
+            let get = button(&["bare", "link"], &label(text, &[]), &format!("{text}: installs Direct's helper"));
             get.set_halign(gtk::Align::End);
             get.set_valign(gtk::Align::Start);
             get.set_margin_top(15);
             get.set_margin_end(14);
             let w = self.clone();
-            get.connect_clicked(move |_| w.copy_helper_command());
+            get.connect_clicked(move |b| w.set_up_helper("install", Some(b.clone())));
             modes.add_overlay(&get);
         }
         let about = column(2);
@@ -1877,6 +1883,41 @@ impl Win {
         all.append(&head);
         all.append(&fold);
         all
+    }
+
+    /// Install or update the Direct helper (`install`), or let phones through the firewall (`open`). The desktop
+    /// asks for the password.
+    fn set_up_helper(&self, what: &'static str, button: Option<gtk::Button>) {
+        if self.setting_up.replace(true) {
+            return; // the password window is already up
+        }
+        if what == "install" && self.st.borrow().transfers.iter().any(|t| t.borrow().active() && t.borrow().direct()) {
+            self.setting_up.set(false);
+            return self.show_notice("Not during a transfer", Some("Try again when it's done."), 5000, None);
+        }
+        let text = button.as_ref().and_then(|b| b.child()).and_downcast::<gtk::Label>();
+        let before = text.as_ref().map(|l| l.label());
+        if let Some(l) = &text {
+            l.set_label("Installing…");
+        }
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            use super::desktop::Setup;
+            let r = super::desktop::helper_setup(what).await;
+            w.setting_up.set(false);
+            if let (Some(l), Some(t)) = (text, before) {
+                l.set_label(&t);
+            }
+            match (r, what) {
+                (Setup::Done, "install") => w.show_notice("Direct is ready", None, 4000, None),
+                (Setup::Done, _) => w.looked.set(0), // look again
+                (Setup::Cancelled, _) => {}
+                (Setup::NotHere, _) => w.copy_helper_command(),
+                (Setup::Failed, _) => w.show_notice("That didn't work", Some("Running the installer in a terminal may."), 0, Some(("Copy command", Rc::new(|w: &Win| w.copy_helper_command())))),
+            }
+            w.core.send(json!({"c": "direct_check"}));
+            w.core.send(json!({"c": "firewall_check"}));
+        });
     }
 
     fn copy_helper_command(&self) {
@@ -2254,7 +2295,7 @@ impl Win {
 
     // ================================================================== dev: frames and the tour
 
-    /// `--shots DIR FROM TO FPS`: the window as PNGs at 125% (as the Windows references), then quit.
+    /// `--shots DIR FROM TO FPS`: the window as PNGs at 125% (as the Windows references; `--at 1` for another scale), then quit.
     fn take_shot(&self, time: i64) {
         thread_local!(static SHOTS: Cell<(i64, u32)> = const { Cell::new((0, 0)) });
         let [dir, from, to, fps, ..] = self.dev.after("--shots") else { return };
@@ -2274,10 +2315,11 @@ impl Win {
         let (w, file) = (self.clone(), Path::new(dir).join(format!("{:06.0}.png", t * 1000.0)));
         // after this frame is painted: until then the window has nothing to copy
         glib::idle_add_local_once(move || {
-            let all = graphene::Rect::new(0.0, 0.0, 475.0, 650.0);
+            let at: f32 = w.dev.after("--at").first().and_then(|v| v.parse().ok()).unwrap_or(1.25);
+            let all = graphene::Rect::new(0.0, 0.0, 380.0 * at, 520.0 * at);
             let s = gtk::Snapshot::new();
             s.append_color(&palette().paper, &all);
-            gtk::WidgetPaintable::new(w.win.content().as_ref()).snapshot(&s, 475.0, 650.0);
+            gtk::WidgetPaintable::new(w.win.content().as_ref()).snapshot(&s, 380.0 * at as f64, 520.0 * at as f64);
             if let (Some(node), Some(r)) = (s.to_node(), w.win.renderer()) {
                 let _ = std::fs::create_dir_all(file.parent().unwrap());
                 let _ = r.render_texture(node, Some(&all)).save_to_png(file);

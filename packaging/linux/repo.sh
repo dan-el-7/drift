@@ -52,7 +52,7 @@ IsRuntime=false
 RuntimeRepo=https://dl.flathub.org/repo/flathub.flatpakrepo
 GPGKey=$(base64 -w0 "$KEYS/drift-flatpak.pub.gpg")
 F
-# what install.sh fetches: itself, the ref, and the helper from helper/build.sh OUTDIR
-cp packaging/linux/install.sh "$OUT/drift.flatpakref" "$OUT"/drift-direct-linux-*.tar.gz "$OUT"/drift-direct-linux-*.tar.gz.sha256 "$SITE/"
+# install.sh, and the ref it installs from (the helper is in the app)
+cp packaging/linux/install.sh "$OUT/drift.flatpakref" "$SITE/"
 du -sh "$SITE"
 echo "$(find "$SITE" -type f | wc -l) files, the largest $(find "$SITE" -type f -printf '%s\n' | sort -n | tail -1) bytes (Pages: 20,000 files, 25 MiB each)"
