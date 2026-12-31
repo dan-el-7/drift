@@ -2,7 +2,7 @@
 
 Quick Share for Windows and Linux, made to be quick.
 
-Drift sends files between your PC and any Android phone using Google's Quick Share protocol, so it works with the share sheet you already have. When both sides run Drift, it skips your Wi-Fi network and opens a direct link between the two devices instead, which in my tests runs at whatever the radio can carry (50–60 MB/s on 5 GHz).
+Drift sends files between your PC and any Android phone using Google's Quick Share protocol, so it works with the share sheet you already have. When both sides run Drift, it skips your Wi-Fi network and opens a direct link between the two devices instead. In my tests that's 75–80 MB/s on 5 GHz, and I've seen 120 MB/s on files that compress well. LocalSend on the same Wi-Fi did 9.
 
 <p align="center"><img src="docs/drift.png" alt="Drift on Windows (choosing a device, receiving over a direct link) and on Android" width="900"></p>
 
@@ -23,9 +23,12 @@ Grab the latest build from [Releases](https://github.com/dan-el-7/drift/releases
 - **Receive.** Leave Drift open (or in the tray). On the phone, share something → Quick Share → pick your PC. Check the code matches, then accept.
 - **Send.** Drop files or folders onto the window, or click **Send**, and tap a device.
 - **Trust a device.** On a request from a Drift device, choose **Always accept** and it won't ask again.
+- **If the link drops**, the transfer picks up where it stopped instead of starting over (Drift to Drift).
+- **Pick how it connects** in Settings: Direct, Dual (the direct link and your Wi-Fi together) or Wi-Fi only. Compression is under there too, and it leaves photos and videos alone.
+- **Activity** remembers what you sent and received, and which files didn't make it.
 - **On Android** there's a Quick Settings tile that makes you visible for 10 minutes, and Drift shows up in the share sheet and in "Open with".
 
-If something gets stuck, Settings has **Restart Bluetooth** (on the PC) and a Wi-Fi Direct **Reset pairing** (on both). Turning Bluetooth off and on fixes most of the rest.
+If something gets stuck, Settings has **Restart Bluetooth** (on the PC) and a Wi-Fi Direct **Reset pairing** (on Windows and Android). Turning Bluetooth off and on fixes most of the rest.
 
 On Windows, quit Google's own Quick Share app while using Drift, or phones may find it instead.
 
@@ -33,13 +36,7 @@ On Windows, quit Google's own Quick Share app while using Drift, or phones may f
 
 Drift keeps the logs of the current session and the three before it (`core.log`, then `core.1.log` and up).
 
-**Windows** (PowerShell): copies it to your Desktop.
-
-```powershell
-Copy-Item "$env:APPDATA\Drift\core.log" "$HOME\Desktop\drift-pc.log"
-```
-
-**Linux** and **Android**: Settings, then **Show log** or **Share log** at the bottom.
+Settings has it at the very bottom: **Show log** on Windows and Linux, **Share log** on Android.
 
 Open an [issue](https://github.com/dan-el-7/drift/issues) with what you did and attach the logs. They include your device names and local IP addresses, so look them over before posting.
 
