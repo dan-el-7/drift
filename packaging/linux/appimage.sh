@@ -12,9 +12,19 @@ rm -rf "$DIR"
 mkdir -p "$DIR/usr/"{bin,lib,share} "$WORK/build" "$(dirname "$OUT")"
 
 packaging/linux/helper/build.sh # the Direct helper travels with the app, as in the Flatpak
-podman build -q -t drift-appimage - <<F
+# Debian's GTK 4.18 takes whatever version of linux-dmabuf the compositor has, and crashes at startup on version 6
+# (niri 26.12). So it's rebuilt to stop at 5, as GTK 4.20 does. That takes a while, but only the first time.
+podman build -q -t drift-appimage - <<'F'
 FROM docker.io/library/debian:13
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential pkg-config libgtk-4-dev libadwaita-1-dev patchelf squashfs-tools libglib2.0-bin >/dev/null
+RUN set -e; sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources; \
+  export DEB_BUILD_PROFILES="nocheck nodoc noudeb" DEB_BUILD_OPTIONS="nocheck nodoc noddebs"; \
+  apt-get update -qq; apt-get build-dep -y -qq --no-install-recommends gtk4 >/dev/null; \
+  mkdir /gtk; cd /gtk; apt-get source -qq gtk4; cd gtk4-*/; \
+  sed -i 's/&zwp_linux_dmabuf_v1_interface, version)/\&zwp_linux_dmabuf_v1_interface, MIN (version, 5))/' gdk/wayland/gdkdisplay-wayland.c; \
+  grep -q 'zwp_linux_dmabuf_v1_interface, MIN (version, 5))' gdk/wayland/gdkdisplay-wayland.c; \
+  dpkg-buildpackage -b -uc -us >/gtk/log 2>&1 || { tail -50 /gtk/log; exit 1; }; \
+  dpkg -i /gtk/libgtk-4-1_*.deb; cd /; rm -rf /gtk
 F
 # The program itself plus the libraries every desktop doesn't have. Left to the system: glibc, and what talks to its
 # graphics drivers, display server and fonts (theirs have to match the driver's, not ours).
