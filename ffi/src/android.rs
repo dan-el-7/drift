@@ -114,17 +114,36 @@ async fn bridge(emit: crate::Emit, mut what: serde_json::Value) -> anyhow::Resul
     Ok(s)
 }
 
+/// What's on the air, and the number of the BLE channel the app listens on (0: none yet).
+static ON_AIR: std::sync::Mutex<(Option<drift_app::Adverts>, u16)> = std::sync::Mutex::new((None, 0));
+
+fn advertise(emit: &crate::Emit) {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02X}")).collect::<String>();
+    let on = ON_AIR.lock().unwrap();
+    let long = on.0.as_ref().and_then(|a| a.long.clone()).filter(|_| on.1 != 0).map(|l| hex(&drift_core::ble::with_psm(l, on.1)));
+    emit.send(serde_json::json!({ "t": "bt_advertise", "data": on.0.as_ref().map(|a| hex(&a.short)), "long": long }));
+}
+
+/// The app listens on a BLE channel now (it can't before it has the permission): say so in our advert.
+pub(crate) fn bt_channel(psm: u16, emit: &crate::Emit) {
+    tracing::info!(psm, "listening on a BLE channel");
+    ON_AIR.lock().unwrap().1 = psm;
+    advertise(emit);
+}
+
 /// The phone's own Bluetooth "port": the core tells the app what to advertise (`bt_advertise`,
-/// data null = stop) and where to bring accepted RFCOMM links (`bt_listen`: Drift's service UUID,
-/// a loopback port and a token). The app writes the token and the peer's 6-byte address first.
+/// data null = stop) and where to bring accepted links (`bt_listen`: Drift's service UUID,
+/// a loopback port, and a token each for RFCOMM and the BLE channel). The app writes the token and the
+/// peer's 6-byte address first.
 pub(crate) fn install_bt_port(emit: crate::Emit, rt: &tokio::runtime::Runtime) {
     use std::sync::Arc;
     use tokio::io::AsyncReadExt;
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02X}")).collect::<String>();
     let adv_emit = emit.clone();
     drift_app::set_external_bt(Some(Arc::new(drift_app::ExternalBt {
-        advertise: Box::new(move |adv: Option<Vec<u8>>| {
-            adv_emit.send(serde_json::json!({ "t": "bt_advertise", "data": adv.map(|a| hex(&a)) }));
+        advertise: Box::new(move |adv: Option<drift_app::Adverts>| {
+            ON_AIR.lock().unwrap().0 = adv;
+            advertise(&adv_emit);
         }),
     })));
     rt.spawn(async move {
@@ -133,9 +152,9 @@ pub(crate) fn install_bt_port(emit: crate::Emit, rt: &tokio::runtime::Runtime) {
             Err(e) => return tracing::warn!("bt port: {e}"),
         };
         let Ok(port) = l.local_addr().map(|a| a.port()) else { return };
-        let token: [u8; 16] = rand::random();
+        let (token, channel): ([u8; 16], [u8; 16]) = (rand::random(), rand::random());
         let uuid = drift_core::ble::uuid_string(&drift_core::ble::name_uuid(drift_app::nearby::DRIFT_BT_SERVICE));
-        emit.send(serde_json::json!({ "t": "bt_listen", "uuid": uuid, "port": port, "token": hex(&token) }));
+        emit.send(serde_json::json!({ "t": "bt_listen", "uuid": uuid, "port": port, "token": hex(&token), "channel_token": hex(&channel) }));
         loop {
             let Ok((mut s, peer)) = l.accept().await else { continue };
             if !peer.ip().is_loopback() {
@@ -144,13 +163,18 @@ pub(crate) fn install_bt_port(emit: crate::Emit, rt: &tokio::runtime::Runtime) {
             tokio::spawn(async move {
                 let mut head = [0u8; 22];
                 let ok = tokio::time::timeout(std::time::Duration::from_secs(5), s.read_exact(&mut head)).await;
-                if !matches!(ok, Ok(Ok(_))) || head[..16] != token {
+                if !matches!(ok, Ok(Ok(_))) || (head[..16] != token && head[..16] != channel) {
                     return tracing::warn!("bt port: bad bridge");
                 }
                 let mac = head[16..].iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(":");
                 let _ = s.set_nodelay(true);
-                tracing::info!(%mac, "bluetooth link in");
-                drift_app::bt_incoming(s, mac);
+                if head[..16] == channel {
+                    tracing::info!("BLE channel in");
+                    drift_app::ble_incoming(s, mac);
+                } else {
+                    tracing::info!(%mac, "bluetooth link in");
+                    drift_app::bt_incoming(s, mac);
+                }
             });
         }
     });
@@ -222,6 +246,29 @@ pub(crate) fn p2p_hosted(req: u64, creds: Option<(String, String)>, device_name:
     }
 }
 
+static GROUPS: std::sync::Mutex<Option<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<Result<(String, String), String>>>>> =
+    std::sync::Mutex::new(None);
+
+/// The app is on another phone's group (the host's address, ours), or couldn't join it.
+pub(crate) fn p2p_joined(req: u64, ips: Option<(String, String)>, error: Option<String>) {
+    let tx = GROUPS.lock().unwrap().as_mut().and_then(|m| m.remove(&req));
+    if let Some(tx) = tx {
+        let _ = tx.send(ips.ok_or_else(|| error.unwrap_or_else(|| "couldn't join the group".into())));
+    }
+}
+
+/// Leaves the other phone's group when the share is done with it (or gave up joining).
+struct LeaveGroup {
+    emit: crate::Emit,
+    req: u64,
+}
+impl Drop for LeaveGroup {
+    fn drop(&mut self) {
+        GROUPS.lock().unwrap().as_mut().map(|m| m.remove(&self.req));
+        self.emit.send(serde_json::json!({ "t": "p2p_leave", "req": self.req }));
+    }
+}
+
 /// Ends the group when the share is done with it (or gave up waiting for it).
 struct Unhost {
     emit: crate::Emit,
@@ -262,6 +309,35 @@ impl drift_net::Platform for AndroidPlatform {
                 Err(_) => anyhow::bail!("the app didn't start a group in 15 s"),
             }
         })
+    }
+
+    /// The app joins a group another phone hosts, by its name and passphrase: no search, and no question on
+    /// either phone.
+    fn join_group(&self, offer: drift_net::upgrade::GroupOffer) -> drift_net::upgrade::BoxFuture<'_, anyhow::Result<drift_net::upgrade::JoinedGroup>> {
+        let emit = self.emit.clone();
+        Box::pin(async move {
+            anyhow::ensure!(!offer.ssid.is_empty() && !offer.password.is_empty(), "the group came without a name or passphrase");
+            let req = NEXT_JOIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            GROUPS.lock().unwrap().get_or_insert_with(Default::default).insert(req, tx);
+            tracing::info!(req, ssid = %offer.ssid, freq = offer.frequency, "asking the app to join a Wi-Fi Direct group");
+            emit.send(serde_json::json!({ "t": "p2p_join", "req": req, "ssid": offer.ssid, "password": offer.password, "frequency": offer.frequency }));
+            let guard = LeaveGroup { emit, req };
+            match tokio::time::timeout(std::time::Duration::from_secs(30), rx).await {
+                Ok(Ok(Ok((remote_ip, local_ip)))) => Ok(drift_net::upgrade::JoinedGroup { remote_ip, local_ip, guard: Box::new(guard) }),
+                Ok(Ok(Err(e))) => anyhow::bail!("{e}"),
+                Ok(Err(_)) => anyhow::bail!("joining cancelled"),
+                Err(_) => anyhow::bail!("the app didn't join in 30 s"),
+            }
+        })
+    }
+
+    fn calls_host(&self) -> bool {
+        true
+    }
+
+    fn drop_dead_links(&self) {
+        self.emit.send(serde_json::json!({ "t": "p2p_drop" }));
     }
 
     fn join_wifi(&self, ssid: String, password: String, frequency: i32) -> drift_net::upgrade::BoxFuture<'_, anyhow::Result<drift_net::upgrade::JoinedWifi>> {

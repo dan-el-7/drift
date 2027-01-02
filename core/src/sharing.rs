@@ -364,6 +364,9 @@ impl ReceiveSession {
         match ptf::payload_header::PayloadType::try_from(header.r#type.unwrap_or(0)) {
             Ok(ptf::payload_header::PayloadType::Bytes) => {
                 let Some(data) = self.bytes.push(id, &chunk) else { return Ok(vec![]) };
+                if self.texts.contains_key(&id) && self.state != State::Receiving {
+                    return Err(SessionError::NotAccepted(id)); // nothing is shown before a yes
+                }
                 if let Some(item) = self.texts.remove(&id) {
                     let content = String::from_utf8_lossy(&data).into_owned();
                     let mut out = vec![Action::Event(Event::Text { item, content })];

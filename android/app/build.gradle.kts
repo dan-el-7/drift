@@ -12,8 +12,8 @@ android {
         applicationId = "app.drift"
         minSdk = 31 // RenderEffect (Ink's blur + threshold)
         targetSdk = 37
-        versionCode = 12
-        versionName = "0.3.0"
+        versionCode = 13
+        versionName = "0.5.0"
         ndk { abiFilters += "arm64-v8a" }
     }
     buildTypes {

@@ -16,12 +16,15 @@ Grab the latest build from [Releases](https://github.com/dan-el-7/drift/releases
   ```sh
   curl -fsSL https://driftshare.pages.dev/install.sh | sh
   ```
+
+  There's also an AppImage in the release, for recent distros (Debian 13, Ubuntu 25.04, Fedora 42 or newer). It doesn't update itself.
 - **Android 12 or newer (optional):** install `Drift-android.apk` and allow installs from your browser or file manager when asked. You don't need it to receive from a phone, since stock Quick Share talks to Drift fine. It's what turns on the fast direct link.
 
 ## Using it
 
 - **Receive.** Leave Drift open (or in the tray). On the phone, share something → Quick Share → pick your PC. Check the code matches, then accept.
 - **Send.** Drop files or folders onto the window, or click **Send**, and tap a device.
+- **Phone to phone.** With Drift open on both, they find each other and open the same direct link. They don't need to be on the same Wi-Fi, or on any.
 - **Trust a device.** On a request from a Drift device, choose **Always accept** and it won't ask again.
 - **If the link drops**, the transfer picks up where it stopped instead of starting over (Drift to Drift).
 - **Pick how it connects** in Settings: Direct, Dual (the direct link and your Wi-Fi together) or Wi-Fi only. Compression is under there too, and it leaves photos and videos alone.

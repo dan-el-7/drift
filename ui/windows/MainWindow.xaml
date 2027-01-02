@@ -20,11 +20,7 @@
         </Canvas>
 
         <!-- Nearby devices (buttons over their drops). -->
-        <Canvas x:Name="Nodes">
-            <!-- Blitz: seven quick clicks on the ring during a transfer (no hint: an easter egg) -->
-            <Border x:Name="BlitzHit" Width="180" Height="180" Background="Transparent" Visibility="Collapsed"
-                    PointerPressed="OnBlitzTap" />
-        </Canvas>
+        <Canvas x:Name="Nodes" />
 
         <!-- Activity / Settings sheet. -->
         <Grid x:Name="Sheet" Margin="0,48,0,44" Visibility="Collapsed">
@@ -57,13 +53,6 @@
             <TextBlock x:Name="Mark" Grid.Column="1" Text="drift" Margin="8,0,0,1" VerticalAlignment="Center"
                        FontFamily="{StaticResource DriftDisplay}" FontSize="15" FontWeight="SemiBold" CharacterSpacing="-40"
                        Foreground="{StaticResource DriftFg}" IsHitTestVisible="False" />
-            <!-- Blitz unlocked for this transfer: a small bolt beside the wordmark (positioned in code) -->
-            <Path x:Name="BlitzMark" Grid.Column="1" HorizontalAlignment="Left" VerticalAlignment="Center" Width="9" Height="13"
-                  Stretch="Uniform" Data="M6.2,0 L0.6,8 L4.6,8 L3.4,14 L9.4,5.4 L5.4,5.4 Z" Stroke="{StaticResource DriftFg}"
-                  StrokeThickness="1.2" StrokeLineJoin="Round" Visibility="Collapsed" IsHitTestVisible="False"
-                  RenderTransformOrigin="0.5,0.5">
-                <Path.RenderTransform><ScaleTransform x:Name="BlitzScale" /></Path.RenderTransform>
-            </Path>
             <TextBlock x:Name="Crumb" Grid.Column="1" VerticalAlignment="Center" Margin="0,0,0,1" Visibility="Collapsed"
                        FontFamily="{StaticResource DriftDisplay}" FontSize="15" FontWeight="SemiBold" CharacterSpacing="-30"
                        Foreground="{StaticResource DriftFg}" IsHitTestVisible="False" />

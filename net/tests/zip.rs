@@ -70,7 +70,7 @@ async fn share(tag: &str, files: &[(&str, Vec<u8>)], zips: (bool, bool), mbps: f
     let receiver = tokio::spawn(async move {
         let local = ident(b"RECV", zips.1);
         let conn = drift_net::accept(b, &local).await.unwrap();
-        let cfg = ReceiveConfig { download_dir: dir, ladder: vec![], health: Arc::new(Health::default()), timeouts: Timeouts::default(), hold_after_switch: None, bluetooth: false, share: 1, stall_timeout: Duration::from_secs(10), cancel: None };
+        let cfg = ReceiveConfig { download_dir: dir, ladder: vec![], health: Arc::new(Health::default()), timeouts: Timeouts::default(), hold_after_switch: None, bluetooth: false, on_their_group: false, share: 1, stall_timeout: Duration::from_secs(10), cancel: None, trusts: Default::default() };
         drift_net::receive::run(conn, &local, &cfg, Arc::new(NoPlatform), rev_tx).await
     });
     let (sev_tx, _sev_rx) = mpsc::unbounded_channel();

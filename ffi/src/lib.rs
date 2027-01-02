@@ -130,6 +130,18 @@ enum Cmd {
         #[serde(default)]
         error: Option<String>,
     },
+    /// The app joined the group a `p2p_join` named (the host's address and ours), or couldn't (error).
+    P2pJoined {
+        req: u64,
+        #[serde(default)]
+        host: Option<String>,
+        #[serde(default)]
+        ip: Option<String>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// The app takes BLE channels on this number (Android).
+    BtChannel { psm: u16 },
     /// The app opened a `wifi_connect` socket (fd, now ours) or couldn't (error).
     WifiConnected {
         conn: u64,
@@ -289,6 +301,7 @@ fn start(raw: &str, cb: Callback, user: isize) -> Option<Box<Core>> {
         download_dir: PathBuf::from(cfg.download_dir),
         ladder: drift_app::Config::default_ladder(),
         device_key,
+        trusts: Default::default(),
         trusted_only: false,
     };
     #[cfg(target_os = "android")]
@@ -307,13 +320,15 @@ fn start(raw: &str, cb: Callback, user: isize) -> Option<Box<Core>> {
 /// start high and never collide.
 static NEXT_SEND: AtomicU64 = AtomicU64::new(1 << 40);
 
+type Sends = Arc<Mutex<HashMap<u64, (tokio::task::AbortHandle, Arc<tokio::sync::Notify>)>>>;
+
 #[derive(Clone)]
 struct Shared {
     emit: Emit,
     /// Incoming shares waiting for accept/decline.
     decisions: Arc<Mutex<HashMap<u64, oneshot::Sender<bool>>>>,
     /// Outgoing shares in flight (task, cancel signal).
-    sends: Arc<Mutex<HashMap<u64, (tokio::task::AbortHandle, Arc<tokio::sync::Notify>)>>>,
+    sends: Sends,
     /// Shares whose outcome the UI already has (exactly one `done` per share).
     done: Arc<Mutex<HashSet<u64>>>,
     /// Last seen nearby devices (kept after scanning stops: the UI stops the scan, then sends).
@@ -365,6 +380,8 @@ impl Shared {
 
 async fn run(mut cfg: drift_app::Config, mut cmds: mpsc::UnboundedReceiver<Cmd>, emit: Emit, store: trust::Store) {
     let sh = Shared::new(emit, store);
+    let store = sh.trust.clone();
+    cfg.trusts = drift_net::receive::Trusts(Arc::new(move |k| store.lock().unwrap().find(k).is_some()));
     sh.emit.send(sh.trust.lock().unwrap().event()); // the UI's Trusted devices list
     let mut service: Option<drift_app::Service> = None;
     let mut _discovery: Option<nearby::Discovery> = None; // held: dropping it stops the beacon and scanners
@@ -566,6 +583,18 @@ async fn run(mut cfg: drift_app::Config, mut cmds: mpsc::UnboundedReceiver<Cmd>,
                 android::p2p_hosted(req, ssid.zip(password), device_name, frequency.unwrap_or(-1), error);
                 #[cfg(not(target_os = "android"))]
                 let _ = (req, ssid, password, device_name, frequency, error);
+            }
+            Cmd::P2pJoined { req, host, ip, error } => {
+                #[cfg(target_os = "android")]
+                android::p2p_joined(req, host.zip(ip), error);
+                #[cfg(not(target_os = "android"))]
+                let _ = (req, host, ip, error);
+            }
+            Cmd::BtChannel { psm } => {
+                #[cfg(target_os = "android")]
+                android::bt_channel(psm, &sh.emit);
+                #[cfg(not(target_os = "android"))]
+                let _ = psm;
             }
             Cmd::WifiConnected { conn, fd, error } => {
                 #[cfg(target_os = "android")]
@@ -909,8 +938,10 @@ fn send(sh: &Shared, our_name: &str, device_key: Option<Arc<drift_core::trust::D
     let our_name = our_name.to_string();
     let signal = Arc::new(tokio::sync::Notify::new());
     let signal_out = signal.clone();
+    let mut list = sh.sends.lock().unwrap(); // held until it's in: a send can be over before that
     let task = tokio::spawn(async move {
         let sh = sh2;
+        let _listed = Listed(sh.sends.clone(), id);
         // A Drift receiver: if the link dies mid-share, carry on where it stopped on a fresh connection
         // (`drift_net::resume`), for as long as the receiver keeps what it has. It isn't asked again, and
         // the transfer stays the same on screen. An older Drift can't: there it starts over, once, without
@@ -1029,9 +1060,14 @@ fn send(sh: &Shared, our_name: &str, device_key: Option<Arc<drift_core::trust::D
             drop(handle);
             match result {
                 Ok(()) => {
-                    sh.sends.lock().unwrap().remove(&id);
                     sh.finish(id, "completed", None);
                     return;
+                }
+                // it was never answered: ask again, once, on a new connection
+                Err(e) if dev.drift && !ended && attempt == 0 && e.to_string() == drift_net::send::SILENT_WHILE_ASKING => {
+                    tracing::warn!(id, "{e:#}; trying again");
+                    sh.emit.send(json!({ "t": "waiting", "share": id, "direction": "outgoing", "name": dev.name }));
+                    attempt += 1;
                 }
                 Err(e) if dev.drift && !ended && (moved || lost_at.is_some()) && {
                     if moved {
@@ -1054,20 +1090,18 @@ fn send(sh: &Shared, our_name: &str, device_key: Option<Arc<drift_core::trust::D
                     tokio::select! {
                         _ = tokio::time::sleep(wait) => {}
                         _ = signal.notified() => {
-                            sh.sends.lock().unwrap().remove(&id);
                             return sh.finish(id, "cancelled", None);
                         }
                     }
                     (attempt, tries) = (attempt + 1, tries + 1);
                 }
                 Err(e) => {
-                    sh.sends.lock().unwrap().remove(&id);
                     tracing::warn!(id, "send failed: {e:#}");
                     let why = if connected || lost_at.is_some() {
                         format!("Lost the link to {}", dev.name)
                     } else if format!("{e:#}").contains(nearby::BT_REFUSED) {
                         format!("{} didn't take the Bluetooth connection. Check Bluetooth is on on both devices, then try again.", dev.name)
-                    } else if format!("{e:#}").contains("Bluetooth connect failed") && dev.routes.iter().all(|r| !matches!(r, Route::Lan { .. })) {
+                    } else if format!("{e:#}").contains("Bluetooth connect failed") && dev.device_type == DeviceType::Laptop && dev.routes.iter().all(|r| !matches!(r, Route::Lan { .. })) {
                         // F8: a PC's Bluetooth can stop taking connections after Wi-Fi Direct sessions while
                         // still advertising; only a radio restart on the PC fixes it, so say where that is
                         format!("Couldn't reach {} over Bluetooth. On the PC: Drift Settings › Restart Bluetooth.", dev.name)
@@ -1080,7 +1114,16 @@ fn send(sh: &Shared, our_name: &str, device_key: Option<Arc<drift_core::trust::D
             }
         }
     });
-    sh.sends.lock().unwrap().insert(id, (task.abort_handle(), signal_out));
+    list.insert(id, (task.abort_handle(), signal_out));
+}
+
+/// A send's place in the list, given up however it ends (a cancel that hangs is ended by force).
+struct Listed(Sends, u64);
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
 }
 
 /// Drift's device key and the trusted-devices list, in %AppData%\Drift.

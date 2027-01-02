@@ -6,43 +6,53 @@
 //! comes up the laptop's internet (and any VPN tunnel) is routed into it. We only
 //! ever touch default routes whose next hop is on a Wi-Fi Direct group subnet.
 
-use std::process::Command;
+use std::net::Ipv4Addr;
 
 use anyhow::{Result, bail};
+
+use crate::{elevated_powershell, powershell};
 
 /// Group subnets: Android GO (192.168.49.0/24) and Windows ICS/GO (192.168.137.0/24).
 const P2P_PREFIXES: [&str; 2] = ["192.168.49.", "192.168.137."];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaleRoute {
-    pub interface: String,
+    pub interface: u32,
     pub next_hop: String,
 }
 
+/// `interface|next hop|its addresses` per line. Another PC's hotspot is 192.168.137.x too, and there the
+/// route is that network's own: an interface with an address of its own beside the next hop is really on
+/// that network, and keeps it. What's left of a group has the route but no such address (or *is* the next hop).
 fn parse(out: &str) -> Vec<StaleRoute> {
     out.lines()
         .filter_map(|l| {
-            let (iface, hop) = l.trim().split_once('|')?;
-            P2P_PREFIXES.iter().any(|p| hop.starts_with(p)).then(|| StaleRoute { interface: iface.into(), next_hop: hop.into() })
+            let mut f = l.trim().split('|');
+            let (iface, hop, addrs) = (f.next()?.parse().ok()?, f.next()?, f.next().unwrap_or(""));
+            let prefix = P2P_PREFIXES.iter().find(|p| hop.starts_with(*p))?;
+            let on_it = addrs.split(',').any(|a| a.starts_with(prefix) && a != hop);
+            (!on_it).then(|| StaleRoute { interface: iface, next_hop: hop.into() })
         })
         .collect()
 }
 
-/// Default routes (active or persistent) pointing into a Wi-Fi Direct subnet.
+/// Default routes (active or persistent) left behind by a Wi-Fi Direct group.
 pub fn find_stale() -> Result<Vec<StaleRoute>> {
     // Routes on ports that ignore default routes stay listed while the group is up but never carry
     // traffic (checked: 1.1.1.1 still goes out the real Wi-Fi), so they aren't a problem: skip them.
     let ps = "Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | \
               Where-Object { (Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).IgnoreDefaultRoutes -ne 'Enabled' } | \
-              ForEach-Object { $_.InterfaceAlias + '|' + $_.NextHop }";
-    let out = { use std::os::windows::process::CommandExt; let mut c = Command::new("powershell"); c.creation_flags(0x0800_0000); c }.args(["-NoProfile", "-NonInteractive", "-Command", ps]).output()?;
-    let mut routes = parse(&String::from_utf8_lossy(&out.stdout));
+              ForEach-Object { \"$($_.InterfaceIndex)|$($_.NextHop)|\" + ((Get-NetIPAddress -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).IPAddress -join ',') }";
+    let mut routes = parse(&powershell(ps)?);
     routes.dedup();
     Ok(routes)
 }
 
 /// Remove them with one elevated call (UAC). Returns how many were found.
 pub fn remove_stale() -> Result<usize> {
+    if let Err(e) = restore_misguarded() {
+        tracing::warn!("default routes on a normal network: {e:#}");
+    }
     // A group we just left takes its (DHCP) default route with it a moment later: only routes that
     // outlive the link are stale. Waiting here means no UAC prompt after an ordinary transfer.
     let mut stale = find_stale()?;
@@ -57,79 +67,107 @@ pub fn remove_stale() -> Result<usize> {
     if stale.is_empty() {
         return Ok(0);
     }
-    let filter = P2P_PREFIXES.iter().map(|p| format!("$_.NextHop -like '{p}*'")).collect::<Vec<_>>().join(" -or ");
-    let inner = format!(
-        "foreach ($s in 'ActiveStore','PersistentStore') {{ Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -PolicyStore $s -ErrorAction SilentlyContinue | Where-Object {{ {filter} }} | Remove-NetRoute -Confirm:$false }}"
-    );
-    let ps = format!(
-        "$p = Start-Process powershell -ArgumentList '-NoProfile','-Command','{}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",
-        inner.replace('\'', "''")
-    );
+    let inner: String = stale
+        .iter()
+        .map(|r| {
+            format!(
+                "foreach ($s in 'ActiveStore','PersistentStore') {{ Get-NetRoute -InterfaceIndex {} -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -NextHop '{}' -PolicyStore $s -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false }}; ",
+                r.interface, r.next_hop
+            )
+        })
+        .collect();
     tracing::info!(?stale, "removing stale Wi-Fi Direct default routes (UAC prompt)");
-    let status = { use std::os::windows::process::CommandExt; let mut c = Command::new("powershell"); c.creation_flags(0x0800_0000); c }.args(["-NoProfile", "-NonInteractive", "-Command", &ps]).status()?;
-    if !status.success() || !find_stale()?.is_empty() {
+    if !elevated_powershell(&inner)? || !find_stale()?.is_empty() {
         bail!("stale routes were not removed (UAC declined?)");
     }
     Ok(stale.len())
 }
 
-/// Ports that are on a Wi-Fi Direct group right now (they hold a 192.168.49.x / 192.168.137.x address)
-/// and would still take a default route from it. Only those: a port's role is known for sure only
-/// while it is in a group, and touching any other port (a PC's main Wi-Fi while it's on Ethernet, say)
-/// would break that network's internet later.
-fn ports_taking_default_routes() -> Result<Vec<u32>> {
-    let filter = P2P_PREFIXES.iter().map(|p| format!("$_.IPAddress -like '{p}*'")).collect::<Vec<_>>().join(" -or ");
-    let ps = format!(
-        "Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {{ {filter} }} | ForEach-Object {{            $i = Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue;            if ($i -and $i.IgnoreDefaultRoutes -eq 'Disabled') {{ $_.InterfaceIndex }} }}"
-    );
-    let out = { use std::os::windows::process::CommandExt; let mut c = Command::new("powershell"); c.creation_flags(0x0800_0000); c }.args(["-NoProfile", "-NonInteractive", "-Command", &ps]).output()?;
-    let mut v: Vec<u32> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect();
-    v.dedup();
-    Ok(v)
+/// The port holding `ip`, our address on the group we just joined, if it would still take a default route
+/// from it. Only that port: until 0.3.0 every port with a 192.168.137.x address counted, and a PC whose own
+/// Wi-Fi was another PC's hotspot lost its internet.
+fn port_taking_default_routes(ip: Ipv4Addr) -> Result<Option<u32>> {
+    let out = powershell(&format!(
+        "Get-NetIPAddress -AddressFamily IPv4 -IPAddress '{ip}' -ErrorAction SilentlyContinue | ForEach-Object {{ \
+         $i = Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue; \
+         if ($i -and $i.IgnoreDefaultRoutes -eq 'Disabled') {{ $_.InterfaceIndex }} }}"
+    ))?;
+    Ok(out.lines().find_map(|l| l.trim().parse().ok()))
 }
 
 /// F5 at the root: make Windows ignore default routes handed out by Wi-Fi Direct groups (a phone's
 /// group gives 192.168.49.1 as gateway, and the Wi-Fi Direct port's metric beats the real Wi-Fi, so
-/// internet traffic and VPN tunnels would head into the phone). One UAC prompt per PC, then it sticks.
-/// No-op when every port already has it. Returns how many ports were changed.
-pub fn ensure_ignore_default_routes() -> Result<usize> {
-    let ports = ports_taking_default_routes()?;
-    if ports.is_empty() {
-        return Ok(0);
-    }
-    let list = ports.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+/// internet traffic and VPN tunnels would head into the phone). One UAC prompt per port, then it sticks.
+/// `ip` is our address on the group. Returns whether the port had to be changed.
+pub fn ensure_ignore_default_routes(ip: &str) -> Result<bool> {
+    let ip: Ipv4Addr = ip.parse()?;
+    let Some(port) = port_taking_default_routes(ip)? else { return Ok(false) };
     let inner = format!(
-        "foreach ($i in @({list})) {{ Set-NetIPInterface -InterfaceIndex $i -AddressFamily IPv4 -IgnoreDefaultRoutes Enabled -ErrorAction SilentlyContinue;          Get-NetRoute -InterfaceIndex $i -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue }}"
+        "Set-NetIPInterface -InterfaceIndex {port} -AddressFamily IPv4 -IgnoreDefaultRoutes Enabled -ErrorAction SilentlyContinue; \
+         Get-NetRoute -InterfaceIndex {port} -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue"
     );
-    let ps = format!(
-        "$p = Start-Process powershell -ArgumentList '-NoProfile','-Command','{}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",
-        inner.replace('\'', "''")
-    );
-    tracing::info!(?ports, "Wi-Fi Direct ports would take default routes from groups; fixing (UAC prompt)");
-    let status = { use std::os::windows::process::CommandExt; let mut c = Command::new("powershell"); c.creation_flags(0x0800_0000); c }.args(["-NoProfile", "-NonInteractive", "-Command", &ps]).status()?;
-    if !status.success() || !ports_taking_default_routes()?.is_empty() {
+    tracing::info!(port, "the Wi-Fi Direct port would take default routes from groups; fixing (UAC prompt)");
+    if !elevated_powershell(&inner)? || port_taking_default_routes(ip)?.is_some() {
         bail!("couldn't set IgnoreDefaultRoutes (UAC declined?)");
     }
-    remember_guarded(&ports);
-    Ok(ports.len())
+    remember_guarded(port);
+    Ok(true)
+}
+
+/// Put back a port we set to ignore default routes that turns out to be on a normal network: a group never
+/// gives an address outside its own subnets. (Drift up to 0.3.0 could do that to a PC's own Wi-Fi.)
+fn restore_misguarded() -> Result<()> {
+    let Some(path) = guard_file() else { return Ok(()) };
+    let guarded: Vec<u32> = std::fs::read_to_string(&path).unwrap_or_default().lines().filter_map(|l| l.trim().parse().ok()).collect();
+    if guarded.is_empty() {
+        return Ok(());
+    }
+    let list = guarded.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let out = powershell(&format!(
+        "foreach ($i in @({list})) {{ if ((Get-NetIPInterface -InterfaceIndex $i -AddressFamily IPv4 -ErrorAction SilentlyContinue).IgnoreDefaultRoutes -eq 'Enabled') \
+         {{ \"$i|\" + ((Get-NetIPAddress -InterfaceIndex $i -AddressFamily IPv4 -AddressState Preferred -ErrorAction SilentlyContinue).IPAddress -join ',') }} }}"
+    ))?;
+    let wrong = on_normal_network(&out);
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    tracing::info!(?wrong, "a normal network's port was set to ignore default routes; putting it back (UAC prompt)");
+    let inner: String = wrong.iter().map(|i| format!("Set-NetIPInterface -InterfaceIndex {i} -AddressFamily IPv4 -IgnoreDefaultRoutes Disabled; ")).collect();
+    if !elevated_powershell(&(inner + "ipconfig /renew | Out-Null"))? {
+        bail!("couldn't be put back (UAC declined?)");
+    }
+    let keep: String = guarded.iter().filter(|i| !wrong.contains(i)).map(|i| format!("{i}\n")).collect();
+    std::fs::write(&path, keep)?;
+    Ok(())
+}
+
+/// `interface|addresses` per line: those with an address no group gives out.
+fn on_normal_network(out: &str) -> Vec<u32> {
+    out.lines()
+        .filter_map(|l| {
+            let (i, addrs) = l.trim().split_once('|')?;
+            let normal = |a: &str| !a.is_empty() && !a.starts_with("169.254.") && !P2P_PREFIXES.iter().any(|p| a.starts_with(p));
+            addrs.split(',').any(normal).then(|| i.parse().ok())?
+        })
+        .collect()
 }
 
 /// The ports we changed, so uninstalling Drift can put them back (ui/windows/Shell/Cleanup.cs reads it).
 pub const GUARD_FILE: &str = "route-guard.txt";
 
-fn remember_guarded(ports: &[u32]) {
-    let Some(dir) = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("Drift")) else { return };
-    let path = dir.join(GUARD_FILE);
-    let mut have: Vec<String> = std::fs::read_to_string(&path).unwrap_or_default().lines().map(String::from).collect();
-    for p in ports {
-        if !have.contains(&p.to_string()) {
-            have.push(p.to_string());
-        }
+fn guard_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("Drift").join(GUARD_FILE))
+}
+
+fn remember_guarded(port: u32) {
+    let Some(path) = guard_file() else { return };
+    let mut have = std::fs::read_to_string(&path).unwrap_or_default();
+    if have.lines().any(|l| l.trim() == port.to_string()) {
+        return;
     }
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(&path, have.join("
-") + "
-");
+    have.push_str(&format!("{port}\n"));
+    let _ = path.parent().map(std::fs::create_dir_all);
+    let _ = std::fs::write(&path, have);
 }
 
 /// The next hop Windows would use to reach the internet right now (no PowerShell: GetBestRoute2).
@@ -163,14 +201,25 @@ mod tests {
     }
 
     #[test]
-    fn only_p2p_next_hops_are_stale() {
-        let out = "WiFi|10.0.0.1\r\nWiFi 2|192.168.49.1\r\nWiFi 3|192.168.137.1\r\nEthernet|192.168.1.1\r\n";
-        assert_eq!(
-            parse(out),
-            vec![
-                StaleRoute { interface: "WiFi 2".into(), next_hop: "192.168.49.1".into() },
-                StaleRoute { interface: "WiFi 3".into(), next_hop: "192.168.137.1".into() },
-            ]
-        );
+    fn only_what_a_group_left_behind_is_stale() {
+        let out = "3|10.0.0.1|10.0.0.7\r\n7|192.168.49.1|\r\n5|192.168.137.1|192.168.137.1\r\n9|192.168.1.1|192.168.1.5\r\n8|192.168.49.1|169.254.3.4\r\n";
+        let hop = |interface, h: &str| StaleRoute { interface, next_hop: h.into() };
+        assert_eq!(parse(out), [hop(7, "192.168.49.1"), hop(5, "192.168.137.1"), hop(8, "192.168.49.1")]);
+    }
+
+    #[test]
+    fn a_pc_on_another_pcs_hotspot_keeps_its_route() {
+        assert_eq!(parse("20|192.168.137.1|192.168.137.52"), []);
+    }
+
+    #[test]
+    fn a_port_on_a_normal_network_is_told_apart() {
+        assert_eq!(on_normal_network("7|\r\n5|192.168.49.12\r\n20|192.168.1.14\r\n6|169.254.1.2\r\n4|192.168.137.9,10.1.2.3"), [20, 4]);
+    }
+
+    #[test]
+    fn this_pcs_ports_can_be_asked() {
+        assert!(find_stale().is_ok());
+        assert_eq!(port_taking_default_routes(Ipv4Addr::new(192, 168, 49, 254)).unwrap(), None);
     }
 }

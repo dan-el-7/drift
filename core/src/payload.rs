@@ -346,12 +346,14 @@ impl BytesAssembler {
         // Bytes payloads are sharing frames, links and text: small. A peer can't make us buffer more.
         const MAX: usize = 16 << 20;
         const MAX_PENDING: usize = 64;
+        const MAX_TOTAL: usize = 2 * MAX; // of all of them together
+        let total: usize = self.pending.values().map(Vec::len).sum();
         if !self.pending.contains_key(&id) && self.pending.len() >= MAX_PENDING {
             return None;
         }
         let buf = self.pending.entry(id).or_default();
         if let Some(body) = &chunk.body {
-            if buf.len() + body.len() > MAX {
+            if buf.len() + body.len() > MAX || total + body.len() > MAX_TOTAL {
                 self.pending.remove(&id);
                 return None;
             }
@@ -375,5 +377,16 @@ mod tests {
             out = a.push(7, p.payload_chunk.as_ref().unwrap());
         }
         assert_eq!(out.unwrap(), b"abc");
+    }
+
+    #[test]
+    fn a_peer_cannot_make_us_hold_much() {
+        use nc::payload_transfer_frame::PayloadChunk;
+        let mut a = BytesAssembler::default();
+        let chunk = PayloadChunk { flags: Some(0), offset: Some(0), body: Some(vec![0; 10 << 20]), index: None };
+        for id in 0..64 {
+            assert!(a.push(id, &chunk).is_none());
+        }
+        assert!(a.pending.values().map(Vec::len).sum::<usize>() <= 32 << 20);
     }
 }

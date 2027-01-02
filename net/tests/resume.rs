@@ -77,8 +77,8 @@ async fn broken(share: u64, paths: &[PathBuf], out: &PathBuf, sending: &Arc<Send
     });
     let (rev_tx, mut rev_rx) = mpsc::unbounded_channel();
     let cfg = ReceiveConfig {
-        download_dir: out.clone(), ladder: vec![], hold_after_switch: None, bluetooth: false, share, health: Arc::new(Health::default()),
-        timeouts: Timeouts::default(), stall_timeout: if share >= 500 && share < 700 { Duration::from_secs(60) } else { Duration::from_millis(1500) }, cancel: None,
+        download_dir: out.clone(), ladder: vec![], hold_after_switch: None, bluetooth: false, on_their_group: false, share, health: Arc::new(Health::default()),
+        timeouts: Timeouts::default(), stall_timeout: if share >= 500 && share < 700 { Duration::from_secs(60) } else { Duration::from_millis(1500) }, cancel: None, trusts: Default::default(),
     };
     let receiver = tokio::spawn(async move {
         let local = ident(b"RECV", None);

@@ -8,6 +8,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.core.content.IntentCompat
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -15,14 +16,17 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         Drift.init(this)
         requestPermissions(
-            arrayOf(
+            listOfNotNull(
+                // Android 12: Wi-Fi Direct is behind the location permission there
+                Manifest.permission.ACCESS_FINE_LOCATION.takeIf { Build.VERSION.SDK_INT < 33 },
+                Manifest.permission.ACCESS_COARSE_LOCATION.takeIf { Build.VERSION.SDK_INT < 33 },
                 Manifest.permission.POST_NOTIFICATIONS,
                 Manifest.permission.BLUETOOTH_SCAN,
                 Manifest.permission.BLUETOOTH_CONNECT,
                 Manifest.permission.BLUETOOTH_ADVERTISE,
                 Manifest.permission.NEARBY_WIFI_DEVICES,
                 "android.permission.ACCESS_LOCAL_NETWORK",
-            ), 1,
+            ).toTypedArray(), 1,
         )
         takeShare(intent)
         setContent { DriftUi() }
@@ -44,12 +48,13 @@ class MainActivity : ComponentActivity() {
     private fun takeShare(i: Intent?) {
         if (i == null) return
         val uris = when (i.action) {
-            Intent.ACTION_SEND -> listOfNotNull(i.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java))
-            Intent.ACTION_SEND_MULTIPLE -> i.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
+            Intent.ACTION_SEND -> listOfNotNull(IntentCompat.getParcelableExtra(i, Intent.EXTRA_STREAM, Uri::class.java))
+            Intent.ACTION_SEND_MULTIPLE -> IntentCompat.getParcelableArrayListExtra(i, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
             // "Open with" from apps that offer no Share: send the file instead of opening it
-            Intent.ACTION_VIEW -> listOfNotNull(i.data?.takeIf { it.scheme == "content" || it.scheme == "file" })
+            Intent.ACTION_VIEW -> listOfNotNull(i.data)
             else -> return
-        }
+        // a path ("file:") is opened as Drift, so another app could name Drift's own files; this way Android checks
+        }.filter { it.scheme == "content" }
         val text = if (uris.isEmpty()) i.getStringExtra(Intent.EXTRA_TEXT) else null
         if (uris.isEmpty() && text == null) return
         hideRunning()

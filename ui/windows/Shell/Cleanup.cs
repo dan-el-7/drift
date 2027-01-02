@@ -30,7 +30,7 @@ public static class Cleanup
             if (!rule && ports.Length == 0) return;
             var script = (rule ? $"netsh advfirewall firewall delete rule name='{RuleName}'; " : "")
                 + (ports.Length > 0 ? $"foreach ($i in @({string.Join(",", ports)})) {{ Set-NetIPInterface -InterfaceIndex $i -AddressFamily IPv4 -IgnoreDefaultRoutes Disabled -ErrorAction SilentlyContinue }}" : "");
-            var p = Process.Start(new ProcessStartInfo("powershell", $"-NoProfile -Command \"{script}\"")
+            var p = Process.Start(new ProcessStartInfo(System.IO.Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"), $"-NoProfile -Command \"{script}\"")
             {
                 UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden,
             });
@@ -42,7 +42,7 @@ public static class Cleanup
 
     private static bool RuleExists()
     {
-        using var p = Process.Start(new ProcessStartInfo("netsh", $"advfirewall firewall show rule name=\"{RuleName}\"")
+        using var p = Process.Start(new ProcessStartInfo(System.IO.Path.Combine(Environment.SystemDirectory, "netsh.exe"), $"advfirewall firewall show rule name=\"{RuleName}\"")
         {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
         });

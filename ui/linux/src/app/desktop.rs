@@ -56,13 +56,29 @@ pub async fn restart_bluetooth() -> Result<bool, glib::Error> {
     Ok(!adapters.is_empty())
 }
 
-/// The Direct helper's files that came with this Drift, as the system outside the sandbox sees them.
+/// The Direct helper's files that came with this Drift, where root outside of it can read them.
 fn helper_files() -> Option<PathBuf> {
+    if let Some(inside) = appimage_dir().map(|d| d.join("usr/share/drift-direct")) {
+        // an AppImage is mounted for its user alone: not even root can look inside
+        let out = glib::user_runtime_dir().join("drift-direct");
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).ok()?;
+        for f in std::fs::read_dir(inside).ok()?.flatten() {
+            std::fs::copy(f.path(), out.join(f.file_name())).ok()?;
+        }
+        return Some(out);
+    }
     app_path(&std::fs::read_to_string("/.flatpak-info").ok()?).map(|p| p.join("share/drift-direct")).filter(|_| Path::new("/app/share/drift-direct/setup.sh").exists())
 }
 
 fn app_path(info: &str) -> Option<PathBuf> {
     info.lines().find_map(|l| l.strip_prefix("app-path=")).map(PathBuf::from)
+}
+
+/// Where this AppImage is mounted, if that's how Drift runs.
+fn appimage_dir() -> Option<PathBuf> {
+    std::env::var_os("APPIMAGE")?;
+    std::env::var_os("APPDIR").map(PathBuf::from)
 }
 
 /// How asking for the helper's setup went.
@@ -72,7 +88,7 @@ pub enum Setup {
     /// The password window was closed.
     Cancelled,
     Failed,
-    /// This Drift didn't bring the helper (not the Flatpak): install.sh has it.
+    /// This Drift didn't bring the helper (a build of your own): install.sh has it.
     NotHere,
 }
 
@@ -81,8 +97,8 @@ pub enum Setup {
 pub async fn helper_setup(what: &str) -> Setup {
     let Some(files) = helper_files() else { return Setup::NotHere };
     let setup = files.join("setup.sh");
-    let args = ["flatpak-spawn", "--host", "pkexec", "/bin/sh"].map(std::ffi::OsStr::new);
-    let argv: Vec<&std::ffi::OsStr> = args.into_iter().chain([setup.as_os_str(), what.as_ref()]).collect();
+    let args: &[&str] = if in_flatpak() { &["flatpak-spawn", "--host", "pkexec", "/bin/sh"] } else { &["pkexec", "/bin/sh"] };
+    let argv: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).chain([setup.as_os_str(), what.as_ref()]).collect();
     let run = async {
         let p = gio::Subprocess::newv(&argv, gio::SubprocessFlags::NONE)?;
         p.wait_future().await?;
@@ -128,7 +144,11 @@ pub async fn open_at_sign_in(on: bool) -> Result<(), String> {
             _ => Ok(()),
         };
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // an AppImage is itself the program to start; what's running now is in a folder that goes away
+    let exe = match std::env::var_os("APPIMAGE") {
+        Some(a) => PathBuf::from(a),
+        None => std::env::current_exe().map_err(|e| e.to_string())?,
+    };
     let _ = std::fs::create_dir_all(file.parent().unwrap());
     std::fs::write(&file, entry(&exe)).map_err(|e| e.to_string())
 }

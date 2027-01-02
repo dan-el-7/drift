@@ -28,12 +28,12 @@ fn recv_cfg(dir: PathBuf) -> ReceiveConfig {
         download_dir: dir,
         ladder: vec![],
         hold_after_switch: None,
-        bluetooth: false,
+        bluetooth: false, on_their_group: false,
         share: 1,
         health: Arc::new(Health::default()),
         timeouts: Timeouts::default(),
         stall_timeout: Duration::from_secs(6),
-        cancel: None,
+        cancel: None, trusts: Default::default(),
     }
 }
 

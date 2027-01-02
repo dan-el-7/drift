@@ -65,6 +65,11 @@ impl Rung {
     pub fn is_direct(self) -> bool {
         matches!(self, Rung::PcHostedDirect | Rung::PhoneHosted)
     }
+    /// Only after a yes, unless we trust the device: joining or hosting a group for it isn't a stranger's to ask
+    /// for, and hosting tells it our group's password.
+    fn waits_for_yes(self, trusted: bool) -> bool {
+        self.disrupts_phone() || (self.is_direct() && !trusted)
+    }
     /// Uses the network both devices are on (all Wi-Fi only mode allows).
     pub fn is_lan(self) -> bool {
         matches!(self, Rung::Lan | Rung::PeerHostedLan)
@@ -144,6 +149,11 @@ pub trait Platform: Send + Sync + 'static {
     /// Can this device join a group someone else hosts? If not, nobody is asked to host one for us.
     fn can_join(&self) -> BoxFuture<'_, bool> {
         Box::pin(async { true })
+    }
+    /// On a group someone else hosts, call the host (true), or have it call us (a PC's firewall lets it in, and
+    /// some phones don't let anyone call an app).
+    fn calls_host(&self) -> bool {
+        false
     }
     fn join_group(&self, _offer: GroupOffer) -> BoxFuture<'_, Result<JoinedGroup>> {
         Box::pin(async { bail!("joining a Wi-Fi Direct group is not supported on this platform") })
@@ -245,6 +255,8 @@ pub struct Upgrader {
     pub active: Option<Rung>,
     guard: Option<Guard>,
     allow_disruptive: bool,
+    /// The other device proved a key we trust.
+    trusted: bool,
     /// Rungs the user configured (for re-queueing LAN on the phone's retry signal).
     configured: Vec<Rung>,
     lan_attempts: u32,
@@ -301,6 +313,7 @@ impl Upgrader {
                 active: None,
                 guard: None,
                 allow_disruptive: false,
+                trusted: false,
                 peer_drift: false,
                 single_hop: false,
                 lan_first: false,
@@ -368,6 +381,14 @@ impl Upgrader {
         self.advance();
     }
 
+    /// The other device proved a key we trust: no need to wait for a yes before the direct link.
+    pub fn set_trusted(&mut self) {
+        if !self.trusted {
+            self.trusted = true;
+            self.advance();
+        }
+    }
+
     /// Start the next possible rung, if any and if nothing is in progress.
     pub fn advance(&mut self) {
         self.next_rung();
@@ -396,7 +417,7 @@ impl Upgrader {
             tracing::info!(next = ?self.ladder.front(), "on LAN for now; setting up the faster link");
         }
         let Some(&rung) = self.ladder.front() else { return };
-        if rung.disrupts_phone() && !self.allow_disruptive {
+        if rung.waits_for_yes(self.trusted) && !self.allow_disruptive {
             return; // wait for accept
         }
         self.ladder.pop_front();
@@ -764,8 +785,7 @@ async fn host_pc_group(
 /// introduce ourselves, as a joiner would.
 async fn connect_reverse(info: &Upi, eid: &str) -> Result<(BoxRead, BoxWrite)> {
     let s = info.wifi_lan_socket.clone().ok_or_else(|| anyhow!("reverse path without a socket"))?;
-    let ip: [u8; 4] = s.ip_address.as_deref().and_then(|b| b.try_into().ok()).ok_or_else(|| anyhow!("bad reverse ip"))?;
-    let addr = (Ipv4Addr::from(ip), s.wifi_port.unwrap_or(0) as u16);
+    let addr = offered_address(s.ip_address.as_deref(), s.wifi_port)?;
     tracing::info!(?addr, "the joiner listens; connecting out");
     let mut last = String::new();
     for _ in 0..8 {
@@ -790,6 +810,33 @@ async fn connect_reverse(info: &Upi, eid: &str) -> Result<(BoxRead, BoxWrite)> {
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
     bail!("connect {addr:?}: {last}")
+}
+
+/// Where a device beside us can be: a private network, or the one we're on (campuses give out public addresses).
+/// An address it names is never somewhere on the internet, and never this device.
+pub fn is_nearby(ip: Ipv4Addr) -> bool {
+    if ip.is_loopback() {
+        return cfg!(debug_assertions); // tests
+    }
+    let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xC0 == 64; // 100.64/10
+    let on_our_network = |i: if_addrs::Interface| match i.addr {
+        if_addrs::IfAddr::V4(a) => {
+            let m = u32::from(a.netmask);
+            m != 0 && m != u32::MAX && u32::from(a.ip) & m == u32::from(ip) & m
+        }
+        _ => false,
+    };
+    ip.is_private() || ip.is_link_local() || shared || if_addrs::get_if_addrs().is_ok_and(|ifs| ifs.into_iter().any(on_our_network))
+}
+
+/// The address in a path the other side offered.
+pub(crate) fn offered_address(ip: Option<&[u8]>, port: Option<i32>) -> Result<(Ipv4Addr, u16)> {
+    let ip: [u8; 4] = ip.and_then(|b| b.try_into().ok()).ok_or_else(|| anyhow!("no usable address offered"))?;
+    let ip = Ipv4Addr::from(ip);
+    if !is_nearby(ip) {
+        bail!("{ip} isn't an address nearby");
+    }
+    Ok((ip, port.unwrap_or(0) as u16))
 }
 
 /// Joiner side of the reverse connection, for a Drift host: listen on our address on its group,
@@ -857,40 +904,71 @@ fn is_mobile_iface(name: &str) -> bool {
     ["rmnet", "ccmni", "pdp", "wwan", "clat"].iter().any(|p| n.starts_with(p))
 }
 
-/// Android's hotspot (SoftAP) interface names; the STA is wlan0, Wi-Fi Direct p2p*.
-fn is_hotspot_iface(name: &str) -> bool {
-    let n = name.to_lowercase();
-    n.starts_with("ap") || n.starts_with("swlan") || n.starts_with("softap") || n == "wlan1" || n == "wlan2"
+/// The hotspot this phone runs, if any: (our address on it, netmask). By Android's names for the interface; the
+/// phone's own Wi-Fi is wlan0, Wi-Fi Direct p2p*. wlan1 and wlan2 can be either: a phone with two Wi-Fi radios (Xiaomi
+/// 14) joins networks with both. Then the internet goes out there, or both are on one network, which no hotspot
+/// shares with anything. Such a phone took everyone on its network for a guest on its hotspot, and never tried for
+/// a direct link.
+fn my_hotspot(ifs: &[(String, Ipv4Addr, Ipv4Addr)], internet: Option<Ipv4Addr>) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    ifs.iter()
+        .find(|(name, ip, mask)| {
+            let n = name.to_lowercase();
+            let shared = || ifs.iter().any(|(other, o, _)| other != name && same_subnet(*o, *ip, *mask));
+            n.starts_with("ap") || n.starts_with("swlan") || n.starts_with("softap") || ((n == "wlan1" || n == "wlan2") && internet != Some(*ip) && !shared())
+        })
+        .map(|(_, ip, mask)| (*ip, *mask))
+}
+
+fn same_subnet(a: Ipv4Addr, b: Ipv4Addr, mask: Ipv4Addr) -> bool {
+    u32::from(a) & u32::from(mask) == u32::from(b) & u32::from(mask)
+}
+
+fn hotspot_now() -> Option<(Ipv4Addr, Ipv4Addr)> {
+    if !cfg!(target_os = "android") {
+        return None;
+    }
+    my_hotspot(&interfaces(), internet_ip())
+}
+
+fn interfaces() -> Vec<(String, Ipv4Addr, Ipv4Addr)> {
+    let v4 = |i: if_addrs::Interface| match i.addr {
+        if_addrs::IfAddr::V4(a) => Some((i.name, a.ip, a.netmask)),
+        _ => None,
+    };
+    if_addrs::get_if_addrs().unwrap_or_default().into_iter().filter_map(v4).collect()
+}
+
+/// This phone's addresses that are gone as soon as it starts a direct link: a second Wi-Fi radio on the same network
+/// as the first (Xiaomi 14), which Android turns off to make room. A share that came in there died on the spot, so
+/// nobody is told of them.
+pub fn short_lived_addresses() -> Vec<Ipv4Addr> {
+    if cfg!(target_os = "android") { second_radio(&interfaces(), internet_ip()) } else { vec![] }
+}
+
+fn second_radio(ifs: &[(String, Ipv4Addr, Ipv4Addr)], internet: Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
+    let wifi: Vec<_> = ifs.iter().filter(|(n, ..)| n.to_lowercase().starts_with("wlan")).collect();
+    // the one to keep: where the internet goes out, else the first
+    let keep = wifi.iter().find(|i| Some(i.1) == internet).or_else(|| wifi.iter().min_by_key(|i| &i.0)).map(|i| i.1);
+    wifi.iter().filter(|i| keep.is_some_and(|k| k != i.1 && same_subnet(k, i.1, i.2))).map(|i| i.1).collect()
+}
+
+/// Our address on the way to the internet (nothing is sent).
+fn internet_ip() -> Option<Ipv4Addr> {
+    local_ip_towards(Ipv4Addr::new(1, 1, 1, 1)).ok()
 }
 
 /// The address we tell a receiver in our connection request: on a phone with its hotspot on, the
 /// hotspot's (a laptop on it sees that as its gateway); otherwise our LAN address.
 pub fn advertised_ip() -> Option<Ipv4Addr> {
-    if cfg!(target_os = "android") {
-        let hs = if_addrs::get_if_addrs().ok()?.into_iter().find_map(|i| match i.addr {
-            if_addrs::IfAddr::V4(a) if is_hotspot_iface(&i.name) && a.ip.is_private() => Some(a.ip),
-            _ => None,
-        });
-        if hs.is_some() {
-            return hs;
-        }
+    if let Some((ip, _)) = hotspot_now().filter(|(ip, _)| ip.is_private()) {
+        return Some(ip);
     }
     lan_ip()
 }
 
 /// Phone side: is `peer` on our own hotspot (inside the subnet of a hotspot interface)?
 pub fn on_my_hotspot(peer: Ipv4Addr) -> bool {
-    if !cfg!(target_os = "android") {
-        return false;
-    }
-    let Ok(ifs) = if_addrs::get_if_addrs() else { return false };
-    ifs.into_iter().any(|i| match i.addr {
-        if_addrs::IfAddr::V4(a) if is_hotspot_iface(&i.name) => {
-            let m = u32::from(a.netmask);
-            u32::from(a.ip) & m == u32::from(peer) & m
-        }
-        _ => false,
-    })
+    hotspot_now().is_some_and(|(ip, mask)| same_subnet(peer, ip, mask))
 }
 
 /// An address on a Wi-Fi Direct group or a Windows hosted network, not on a shared one.
@@ -914,7 +992,7 @@ async fn join_phone_group(platform: &dyn Platform, writer: &Writer, path_rx: one
         .map_err(|_| anyhow!("attempt cancelled"))?;
     let encrypted = !info.supports_disabling_encryption.unwrap_or(false);
     if reverse {
-        let (rd, wr, guard) = join_group_reverse(platform, &info, writer).await?;
+        let (rd, wr, guard) = join_group_reverse(platform, &info, writer, eid).await?;
         return Ok((rd, wr, encrypted, Some(guard)));
     }
     let (sock, guard) = join_direct(platform, &info).await?;
@@ -957,9 +1035,16 @@ pub(crate) async fn join_direct(platform: &dyn Platform, info: &Upi) -> Result<(
 
 /// Join a Drift host's group and have it connect to us there. A link kept from the last share opens at
 /// once, even when it's dead; one that doesn't answer is closed, so the next try joins afresh.
-pub(crate) async fn join_group_reverse(platform: &dyn Platform, info: &Upi, writer: &Writer) -> Result<(BoxRead, BoxWrite, Guard)> {
+pub(crate) async fn join_group_reverse(platform: &dyn Platform, info: &Upi, writer: &Writer, eid: &str) -> Result<(BoxRead, BoxWrite, Guard)> {
     let t = Instant::now();
     let joined = join_group_only(platform, info).await?;
+    if platform.calls_host() {
+        // one after the other: with both under way, each side could settle on a different connection
+        match call_host(&joined.remote_ip, info, eid).await {
+            Ok((rd, wr)) => return Ok((rd, wr, joined.guard)),
+            Err(e) => tracing::info!("the host didn't answer ({e:#}); asking it to call us"),
+        }
+    }
     let wait = if t.elapsed() < Duration::from_secs(1) { Duration::from_secs(6) } else { Duration::from_secs(20) };
     match offer_reverse(writer, &joined.local_ip, wait).await {
         Ok((rd, wr)) => Ok((rd, wr, joined.guard)),
@@ -969,6 +1054,23 @@ pub(crate) async fn join_group_reverse(platform: &dyn Platform, info: &Upi, writ
             Err(e)
         }
     }
+}
+
+/// Phone to phone: on the host's group, connect to it and introduce ourselves.
+async fn call_host(host: &str, info: &Upi, eid: &str) -> Result<(BoxRead, BoxWrite)> {
+    let ip: Ipv4Addr = host.parse().map_err(|_| anyhow!("bad host address {host:?}"))?;
+    let port = info.wifi_direct_credentials.as_ref().and_then(|c| c.port);
+    let addr = offered_address(Some(&ip.octets()), port)?;
+    let sock = tokio::time::timeout(Duration::from_millis(2500), TcpStream::connect(addr)).await.map_err(|_| anyhow!("timeout"))??;
+    let (mut rd, mut wr) = tokio::io::split(crate::channel::Link::new(sock));
+    write_frame(&mut wr, &payload::bwu_client_introduction(eid).encode_to_vec()).await?;
+    let ack = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut rd)).await.map_err(|_| anyhow!("no intro ack"))??;
+    let ack = nc::OfflineFrame::decode(ack.as_slice())?;
+    let ok = ack.v1.and_then(|v| v.bandwidth_upgrade_negotiation).and_then(|b| b.event_type) == Some(BwuEvent::ClientIntroductionAck as i32);
+    if !ok {
+        bail!("expected CLIENT_INTRODUCTION_ACK");
+    }
+    Ok((Box::new(rd), Box::new(wr)))
 }
 
 /// Join the peer's Wi-Fi Direct group (no connection yet).
@@ -1023,8 +1125,7 @@ async fn join_peer_lan(writer: &Writer, path_rx: oneshot::Receiver<Upi>, eid: &s
         .map_err(|_| anyhow!("attempt cancelled"))?;
     let encrypted = !info.supports_disabling_encryption.unwrap_or(false);
     let s = info.wifi_lan_socket.clone().ok_or_else(|| anyhow!("no LAN socket"))?;
-    let ip: [u8; 4] = s.ip_address.as_deref().and_then(|b| b.try_into().ok()).ok_or_else(|| anyhow!("bad LAN ip"))?;
-    let addr = (Ipv4Addr::from(ip), s.wifi_port.unwrap_or(0) as u16);
+    let addr = offered_address(s.ip_address.as_deref(), s.wifi_port)?;
     let sock = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr))
         .await
         .map_err(|_| anyhow!("LAN connect timeout (the network may keep devices apart)"))??;
@@ -1154,12 +1255,26 @@ mod tests {
         // instead. The phone must follow (it used to ignore it and wait for a joiner forever).
         let mut r = rig(vec![], Arc::new(Health::default()));
         r.up.set_peer_drift(true);
+        r.up.allow_disruptive(); // as a sender always does: the user chose to send
         assert!(r.up.take_request(vec![Rung::PcHostedDirect]));
         assert_eq!(r.up.current.as_ref().map(|a| a.rung), Some(Rung::PcHostedDirect));
         assert!(r.up.take_request(vec![Rung::Lan]), "a different request was ignored");
         assert_eq!(r.up.current.as_ref().map(|a| a.rung), Some(Rung::Lan));
         // the same request again is a repeat: ignored
         assert!(!r.up.take_request(vec![Rung::Lan]));
+    }
+
+    #[tokio::test]
+    async fn a_stranger_gets_no_group_before_a_yes() {
+        let mut r = rig(vec![Rung::PcHostedDirect], Arc::new(Health::default()));
+        r.up.advance();
+        assert_eq!(next_path(&mut r, Duration::from_millis(100)).await, None);
+        r.up.allow_disruptive();
+        assert_eq!(next_path(&mut r, Duration::from_secs(2)).await, Some(UpiMedium::WifiDirect as i32));
+        // a device we trust doesn't wait
+        let mut r = rig(vec![Rung::PcHostedDirect], Arc::new(Health::default()));
+        r.up.set_trusted();
+        assert_eq!(next_path(&mut r, Duration::from_secs(2)).await, Some(UpiMedium::WifiDirect as i32));
     }
 
     #[tokio::test]
@@ -1182,6 +1297,37 @@ mod lan_tests {
         assert!(!lan_candidate(Ipv4Addr::new(192, 168, 137, 1)));
         assert!(!lan_candidate(Ipv4Addr::new(192, 168, 49, 1)));
         assert!(!lan_candidate(Ipv4Addr::new(8, 8, 8, 8)));
+    }
+
+    #[test]
+    fn a_second_wifi_radio_is_not_a_hotspot() {
+        let i = |n: &str, a: [u8; 4]| (n.to_string(), Ipv4Addr::from(a), Ipv4Addr::new(255, 255, 255, 0));
+        let home = Ipv4Addr::new(192, 168, 1, 14);
+        // one network, both radios
+        assert_eq!(my_hotspot(&[i("wlan0", [192, 168, 1, 14]), i("wlan1", [192, 168, 1, 17])], Some(home)), None);
+        // the second radio is the one in use
+        assert_eq!(my_hotspot(&[i("wlan1", [192, 168, 1, 14])], Some(home)), None);
+        // and only the first is told to others
+        assert_eq!(second_radio(&[i("wlan0", [192, 168, 1, 14]), i("wlan1", [192, 168, 1, 17]), i("p2p0", [192, 168, 49, 1])], Some(home)), [Ipv4Addr::new(192, 168, 1, 17)]);
+        assert_eq!(second_radio(&[i("wlan1", [192, 168, 1, 17]), i("wlan0", [192, 168, 1, 14])], None), [Ipv4Addr::new(192, 168, 1, 17)]);
+        assert!(second_radio(&[i("wlan0", [192, 168, 1, 14]), i("wlan1", [192, 168, 150, 237])], Some(home)).is_empty());
+        // a real one, with and without Wi-Fi of our own
+        let hotspot = Some((Ipv4Addr::new(192, 168, 150, 237), Ipv4Addr::new(255, 255, 255, 0)));
+        assert_eq!(my_hotspot(&[i("wlan0", [192, 168, 1, 14]), i("wlan1", [192, 168, 150, 237])], Some(home)), hotspot);
+        assert_eq!(my_hotspot(&[i("rmnet_data0", [100, 64, 0, 9]), i("ap0", [192, 168, 150, 237])], None), hotspot);
+        assert_eq!(my_hotspot(&[i("wlan0", [192, 168, 1, 14])], None), None);
+    }
+
+    #[test]
+    fn only_nearby_addresses_are_called() {
+        for ip in [[10, 1, 2, 3], [192, 168, 49, 7], [172, 20, 0, 1], [169, 254, 1, 1], [100, 64, 3, 3]] {
+            assert!(is_nearby(ip.into()), "{ip:?}");
+        }
+        for ip in [[8, 8, 8, 8], [100, 200, 1, 1], [1, 1, 1, 1]] {
+            assert!(!is_nearby(ip.into()), "{ip:?}");
+        }
+        assert!(offered_address(Some(&[9, 9, 9, 9]), Some(443)).is_err());
+        assert!(offered_address(None, Some(443)).is_err());
     }
 
     #[test]

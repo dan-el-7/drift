@@ -35,6 +35,11 @@ const SLOW_CHUNK: usize = 32 * 1024;
 const INFLIGHT: usize = 8;
 /// Nothing heard and nothing sent for this long: the link is dead.
 const SILENT: Duration = Duration::from_secs(8);
+/// The same while the receiver is being asked: nothing else is on the link then, so a keep-alive's answer takes
+/// no time; two of them missing is enough.
+const WAITING_SILENT: Duration = Duration::from_secs(15);
+/// The error for that (the app then asks again on a new connection).
+pub const SILENT_WHILE_ASKING: &str = "the link went silent while the receiver was asked";
 /// Chunk size on a network link that turns out slow (weak Wi-Fi, ~1 MB/s): 8 queued full-size chunks
 /// would hold every control frame back for seconds.
 const WEAK_CHUNK: usize = 64 * 1024;
@@ -213,7 +218,7 @@ async fn join_path(
         }
         // a Drift phone receiving hosts a Wi-Fi Direct group; we join it on our P2P adapter
         Some(UpiMedium::WifiDirect) if reverse.is_some() => {
-            let (rd, wr, guard) = crate::upgrade::join_group_reverse(&*platform, &info, reverse.as_ref().unwrap()).await?;
+            let (rd, wr, guard) = crate::upgrade::join_group_reverse(&*platform, &info, reverse.as_ref().unwrap(), &eid).await?;
             return Ok((rd, wr, encrypted, Rung::PhoneHosted.label(), Some(guard)));
         }
         Some(UpiMedium::WifiDirect) => {
@@ -223,8 +228,7 @@ async fn join_path(
         }
         Some(UpiMedium::WifiLan) => {
             let s = info.wifi_lan_socket.ok_or_else(|| anyhow!("no WIFI_LAN socket"))?;
-            let ip: [u8; 4] = s.ip_address.as_deref().and_then(|b| b.try_into().ok()).ok_or_else(|| anyhow!("bad LAN ip"))?;
-            let addr = (std::net::Ipv4Addr::from(ip), s.wifi_port.unwrap_or(0) as u16);
+            let addr = crate::upgrade::offered_address(s.ip_address.as_deref(), s.wifi_port)?;
             if crate::upgrade::local_ip_towards(addr.0).is_ok_and(crate::upgrade::on_mobile_data) {
                 bail!("not on the receiver's network (only mobile data here)"); // don't wait out a timeout
             }
@@ -260,7 +264,7 @@ fn upgrade_failure(medium: Option<i32>) -> nc::OfflineFrame {
 /// file's real location, which the app may not be allowed to open (a file another app made), so use
 /// the descriptor itself: a duplicate, read from the start.
 async fn open_for_send(path: &std::path::Path) -> std::io::Result<tokio::fs::File> {
-    #[cfg(unix)]
+    #[cfg(target_os = "android")] // elsewhere such a link is anyone's, and its number one of our own files
     if let Ok(target) = std::fs::read_link(path) {
         if let Some(n) = target.to_str().and_then(|t| t.strip_prefix("/proc/self/fd/")).and_then(|n| n.parse::<i32>().ok()) {
             use std::io::Seek;
@@ -770,6 +774,10 @@ pub async fn run_items(
                     }
                     if peer_drift && matches!(session.state(), State::Streaming | State::Sent) && last_heard.elapsed() > SILENT && last_moved.0.elapsed() > SILENT {
                         bail!("the link went silent");
+                    }
+                    // the same while it's being asked: it answers our keep-alives whether anyone taps or not
+                    if peer_drift && session.state() == State::AwaitingResponse && last_heard.elapsed() > WAITING_SILENT {
+                        bail!(SILENT_WHILE_ASKING);
                     }
                     // it sends a keep-alive every 10 s, however slow the link
                     if peer_drift && session.state() == State::Sent && last_heard.elapsed() > Duration::from_secs(60) {

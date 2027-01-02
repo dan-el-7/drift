@@ -5,23 +5,22 @@ import android.content.Context
 import android.net.wifi.WifiManager
 import android.net.wifi.WpsInfo
 import android.net.wifi.p2p.WifiP2pConfig
-import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 
 /**
- * Companion path C1 (NOTES.md): the phone joins the PC's Wi-Fi Direct group itself, on p2p0, so it
- * keeps its own Wi-Fi. The phone *starts* the connection (Android only prompts for incoming ones);
- * the PC pairs and admits it in code. Probe for now: `am start ... --es p2p_join <PC name>`.
+ * Wi-Fi Direct for the core. The phone hosts a group that PCs and other phones join ([serve]), or joins one
+ * another phone hosts ([join]); either way it keeps its own Wi-Fi.
  */
 @SuppressLint("MissingPermission") // NEARBY_WIFI_DEVICES, asked for in MainActivity
 object P2p {
     private const val TAG = "Drift.P2p"
     private val main = Handler(Looper.getMainLooper())
 
-    // ---------------------------------------------------------------- hosting (the real path)
+    // ---------------------------------------------------------------- hosting
 
     /**
      * The phone hosts a Wi-Fi Direct group for a transfer (NOTES.md, "phone hosts, PC joins"): on p2p0,
@@ -35,6 +34,8 @@ object P2p {
     private var hostCh: WifiP2pManager.Channel? = null
     private val serving = mutableSetOf<Long>()
     private var listenWatch: Runnable? = null
+    /** Our group is being started: nothing else may be asked of Wi-Fi Direct until it's there. */
+    private var starting = false
 
     /** Name and passphrase for our saved group, made once per install. */
     private fun groupCreds(ctx: Context): Pair<String, String> {
@@ -63,12 +64,13 @@ object P2p {
      * Called as the app starts: nothing of ours can be in use yet.
      */
     fun closeLeftover(ctx: Context) {
-        val ssid = ctx.getSharedPreferences("drift", Context.MODE_PRIVATE).getString("p2p_ssid", null) ?: return // never hosted
+        val ssid = ctx.getSharedPreferences("drift", Context.MODE_PRIVATE).getString("p2p_ssid", null)
         val mgr = ctx.getSystemService(WifiP2pManager::class.java) ?: return
         val ch = hostCh ?: mgr.initialize(ctx, Looper.getMainLooper(), null)?.also { hostCh = it } ?: return
         runCatching { // without the permission there's nothing to see or close
             mgr.requestGroupInfo(ch) { g ->
-                if (g != null && g.isGroupOwner && g.networkName == ssid && serving.isEmpty()) {
+                val guest = g != null && !g.isGroupOwner && g.networkName?.endsWith("-Drift") == true && guests.isEmpty()
+                if (guest || (g != null && g.isGroupOwner && g.networkName == ssid && serving.isEmpty())) {
                     Log.i(TAG, "closing a group left over from before")
                     mgr.removeGroup(ch, null)
                 }
@@ -82,6 +84,8 @@ object P2p {
         val (ssid, pass) = groupCreds(ctx)
         val t0 = System.currentTimeMillis()
         fun log(m: String) = Log.i(TAG, "%5.1fs serve %d: %s".format((System.currentTimeMillis() - t0) / 1000f, req, m))
+        if (guests.isNotEmpty()) return reply(null, "on another phone's group") // one group at a time
+        leaveLater?.let { main.removeCallbacks(it); leaveLater = null; guestOf = null }
         serving += req
         closeLater?.let { main.removeCallbacks(it); closeLater = null } // the warm group is wanted again
 
@@ -96,15 +100,20 @@ object P2p {
         fun waitForGroup(tries: Int) {
             mgr.requestGroupInfo(ch) { g ->
                 when {
-                    g != null && g.isGroupOwner -> answer(g)
+                    g != null && g.isGroupOwner -> {
+                        starting = false
+                        // given up meanwhile (the other phone can't join, so we join it instead)
+                        if (req in serving) answer(g) else reply(null, "no longer needed")
+                    }
                     tries < 30 -> main.postDelayed({ waitForGroup(tries + 1) }, 250)
-                    else -> { log("group never came up"); serving -= req; reply(null, "the group didn't come up") }
+                    else -> { starting = false; log("group never came up"); serving -= req; reply(null, "the group didn't come up") }
                 }
             }
         }
         var busy = 0
         var home = homeChannel(ctx)
         fun create() {
+            starting = true
             val cfg = WifiP2pConfig.Builder()
                 .setNetworkName(ssid)
                 .setPassphrase(pass)
@@ -118,7 +127,7 @@ object P2p {
                     // BUSY right after another group closed, or while Android is scanning: it passes
                     if (r == WifiP2pManager.BUSY && busy++ < 3) { main.postDelayed({ create() }, 700); return }
                     if (home != null) { home = null; create(); return } // that channel was refused: any 5 GHz one
-                    serving -= req; reply(null, "couldn't start a Wi-Fi Direct group ($r)") }
+                    starting = false; serving -= req; reply(null, "couldn't start a Wi-Fi Direct group ($r)") }
             })
         }
         // ours already up (another transfer)? share it; anything else in the way goes first
@@ -170,7 +179,8 @@ object P2p {
 
     private fun listenUntilJoined(ctx: Context, mgr: WifiP2pManager, ch: WifiP2pManager.Channel) {
         listenWatch?.let { main.removeCallbacks(it) }
-        mgr.startListening(ch, null)
+        // (before Android 13 there's only searching, which answers searches too)
+        if (Build.VERSION.SDK_INT >= 33) mgr.startListening(ch, null) else mgr.discoverPeers(ch, null)
         val started = System.currentTimeMillis()
         val w = object : Runnable {
             override fun run() {
@@ -180,7 +190,7 @@ object P2p {
                         ctx.getSharedPreferences("drift", Context.MODE_PRIVATE).edit().putString("p2p_last_client", it).apply()
                     }
                     if (g == null || g.clientList.isNotEmpty() || System.currentTimeMillis() - started > 60_000) {
-                        mgr.stopListening(ch, null); mgr.stopPeerDiscovery(ch, null)
+                        stopListening(mgr, ch)
                         listenWatch = null
                     } else main.postDelayed(this, 400)
                 }
@@ -199,8 +209,13 @@ object P2p {
             .remove("p2p_ssid").remove("p2p_pass").remove("p2p_last_client").apply()
         val mgr = ctx.getSystemService(WifiP2pManager::class.java) ?: return
         val ch = hostCh ?: mgr.initialize(ctx, Looper.getMainLooper(), null).also { hostCh = it }
-        if (serving.isEmpty()) mgr.removeGroup(ch, null)
+        if (serving.isEmpty() && guests.isEmpty()) mgr.removeGroup(ch, null)
         Log.i(TAG, "Wi-Fi Direct pairing reset")
+    }
+
+    private fun stopListening(mgr: WifiP2pManager, ch: WifiP2pManager.Channel) {
+        if (Build.VERSION.SDK_INT >= 33) mgr.stopListening(ch, null)
+        mgr.stopPeerDiscovery(ch, null)
     }
 
     private var closeLater: Runnable? = null
@@ -219,156 +234,106 @@ object P2p {
         val mgr = ctx.getSystemService(WifiP2pManager::class.java) ?: return
         val ch = hostCh ?: return
         listenWatch?.let { main.removeCallbacks(it) }; listenWatch = null
-        mgr.stopListening(ch, null)
+        stopListening(mgr, ch)
         mgr.removeGroup(ch, null)
         Log.i(TAG, "serve $req: group closed")
     }
 
-    // ---------------------------------------------------------------- probes
+    // ---------------------------------------------------------------- joining another phone's group
+
+    /** The group we're on (or joining) as a guest, and the shares using it. Kept a minute after the last, like our own. */
+    private var guestOf: String? = null
+    private val guests = mutableSetOf<Long>()
+    private var leaveLater: Runnable? = null
+
+    /** Our address on a Wi-Fi Direct group, once it has given us one. */
+    private fun groupAddress(iface: String?): String? = runCatching {
+        java.net.NetworkInterface.getByName(iface ?: return null)?.inetAddresses?.toList()
+            ?.firstOrNull { it is java.net.Inet4Address }?.hostAddress
+    }.getOrNull()
 
     /**
-     * Probe: the phone hosts a saved (persistent) 5 GHz group for the PC to join as a P2P client.
-     * Android asks the user for a fresh join; the question is whether the PC's later re-invocations of
-     * this saved group get in without asking (wpa_supplicant persistent_reconnect).
+     * Join a group another phone hosts, with the name and passphrase it gave us: Android goes straight in, without
+     * a search and without asking on either side. [done]: the host's address and ours.
      */
-    fun host(ctx: Context, minutes: Int = 5) {
-        val mgr = ctx.getSystemService(WifiP2pManager::class.java) ?: return
-        val ch = mgr.initialize(ctx, Looper.getMainLooper(), null)
+    fun join(ctx: Context, req: Long, ssid: String, pass: String, frequency: Int, done: (String?, String?, String?) -> Unit) {
+        val mgr = ctx.getSystemService(WifiP2pManager::class.java) ?: return done(null, null, "no Wi-Fi Direct")
+        val ch = hostCh ?: mgr.initialize(ctx, Looper.getMainLooper(), null)?.also { hostCh = it } ?: return done(null, null, "no Wi-Fi Direct")
         val t0 = System.currentTimeMillis()
-        fun log(m: String) = Log.i(TAG, "%5.1fs host: %s".format((System.currentTimeMillis() - t0) / 1000f, m))
-        fun report(tries: Int) {
+        fun log(m: String) = Log.i(TAG, "%5.1fs join %d: %s".format((System.currentTimeMillis() - t0) / 1000f, req, m))
+        if (serving.isNotEmpty()) return done(null, null, "this phone's own group is in use") // one group at a time
+        if (guests.isNotEmpty() && guestOf != ssid) return done(null, null, "on another phone's group")
+        closeLater?.let { main.removeCallbacks(it); closeLater = null }
+        leaveLater?.let { main.removeCallbacks(it); leaveLater = null }
+        guests += req
+        guestOf = ssid
+
+        fun fail(why: String) {
+            log(why)
+            if (guests.remove(req) && guests.isEmpty()) { guestOf = null; mgr.cancelConnect(ch, null); mgr.removeGroup(ch, null) }
+            done(null, null, why)
+        }
+        fun waitForGroup(until: Long) {
+            if (req !in guests) return // it gave up
             mgr.requestGroupInfo(ch) { g ->
-                if (g != null) {
-                    log("group ${g.networkName} freq ${g.frequency} netId ${g.networkId} clients ${g.clientList.map { it.deviceName }}")
-                    // a group owner is only findable while listening/discovering: do so until the PC is in
-                    mgr.startListening(ch, object : WifiP2pManager.ActionListener {
-                        override fun onSuccess() { log("listening") }
-                        override fun onFailure(r: Int) {
-                            log("startListening failed $r; discovering instead")
-                            mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
-                                override fun onSuccess() { log("discovering") }
-                                override fun onFailure(r: Int) { log("discoverPeers failed $r") }
-                            })
+                mgr.requestConnectionInfo(ch) { info ->
+                    val host = info?.takeIf { it.groupFormed && !it.isGroupOwner }?.groupOwnerAddress?.hostAddress
+                    val ours = g?.takeIf { !it.isGroupOwner }?.let { groupAddress(it.`interface`) }
+                    when {
+                        host != null && ours != null -> {
+                            log("on ${g.networkName}, ${g.frequency} MHz"); done(host, ours, null)
                         }
-                    })
-                }
-                if (g == null && tries < 20) main.postDelayed({ report(tries + 1) }, 500)
-            }
-        }
-        val create = {
-            // Default createGroup = persistent, Android picks the channel. Prefer 5 GHz via the builder's band,
-            // but the builder needs a name/passphrase we keep stable so the saved group is the same each time.
-            val (name, pass) = groupCreds(ctx) // the app's real saved group, so a paired PC gets in
-            val cfg = WifiP2pConfig.Builder()
-                .setNetworkName(name)
-                .setPassphrase(pass)
-                .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)
-                .enablePersistentMode(true)
-                .build()
-            mgr.createGroup(ch, cfg, object : WifiP2pManager.ActionListener {
-                override fun onSuccess() {
-                    log("createGroup ok"); report(0)
-                }
-                override fun onFailure(r: Int) { log("createGroup failed $r") }
-            })
-        }
-        mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() { create() }
-            override fun onFailure(r: Int) { create() }
-        })
-        // log joins as they happen, then leave
-        val watch = object : Runnable {
-            var last = ""
-            override fun run() {
-                mgr.requestGroupInfo(ch) { g ->
-                    val now = g?.clientList?.joinToString { it.deviceName } ?: "(no group)"
-                    if (now != last) {
-                        last = now; log("clients: $now")
-                        if (g?.clientList?.isNotEmpty() == true) { mgr.stopListening(ch, null); mgr.stopPeerDiscovery(ch, null) } // both hop channels
+                        System.currentTimeMillis() > until -> fail("didn't get onto the group")
+                        else -> main.postDelayed({ waitForGroup(until) }, 100)
                     }
                 }
-                if (System.currentTimeMillis() - t0 < minutes * 60_000L) main.postDelayed(this, 500)
-                else mgr.removeGroup(ch, null).also { log("removed") }
             }
         }
-        hostWatch?.let { main.removeCallbacks(it) }
-        hostWatch = watch
-        main.postDelayed(watch, 1000)
-    }
-    private var hostWatch: Runnable? = null
-
-    fun join(ctx: Context, name: String, lowLatency: Boolean = false, done: (String?, String?) -> Unit = { _, _ -> }) {
-        val mgr = ctx.getSystemService(WifiP2pManager::class.java) ?: return done(null, "no Wi-Fi Direct")
-        val ch = mgr.initialize(ctx, Looper.getMainLooper(), null)
-        val t0 = System.currentTimeMillis()
-        fun log(m: String) = Log.i(TAG, "%5.1fs %s".format((System.currentTimeMillis() - t0) / 1000f, m))
-        var connecting = false
-        var tries = 0 // discovery polls
-        var waits = 0 // group polls, counted apart so a slow find doesn't shorten the join wait
-
-        fun waitForGroup() {
-            mgr.requestConnectionInfo(ch) { info ->
-                if (info != null && info.groupFormed && !info.isGroupOwner) {
-                    log("joined; group owner ${info.groupOwnerAddress?.hostAddress}")
-                    mgr.stopPeerDiscovery(ch, null) // discovery hops channels: never keep it running on a live link
-                    // Probe: Wi-Fi power save off while the link is used (public API; works while we're in front).
-                    if (lowLatency) runCatching {
-                        val wm = ctx.getSystemService(android.net.wifi.WifiManager::class.java)
-                        val lock = wm.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "drift-p2p")
-                        lock.acquire(); log("low-latency lock held")
-                        main.postDelayed({ lock.release() }, 180_000)
-                    }.onFailure { log("low-latency lock: $it") }
-                    done(info.groupOwnerAddress?.hostAddress, null)
-                } else if (++waits < 60) main.postDelayed({ waitForGroup() }, 500)
-                else { log("never joined"); done(null, "never joined") }
-            }
-        }
-
-        fun connect(d: WifiP2pDevice) {
-            connecting = true
-            log("found ${d.deviceName} ${d.deviceAddress} (status ${d.status}); connecting (push-button)")
-            val cfg = WifiP2pConfig().apply {
-                deviceAddress = d.deviceAddress
-                wps.setup = WpsInfo.PBC
-                groupOwnerIntent = 0 // the PC is the group owner
-            }
-            // A fresh, temporary group every time. By default Android re-invokes the group it saved
-            // last time (an invitation), which the PC answers "information unavailable": the first
-            // join works, every later one fails. netId -1 = WifiP2pGroup.NETWORK_ID_TEMPORARY.
-            runCatching { WifiP2pConfig::class.java.getField("netId").setInt(cfg, -1) }
-                .onFailure { log("couldn't ask for a temporary group: $it") }
+        var tries = 0
+        fun connect() {
+            if (req !in guests) return
+            val cfg = WifiP2pConfig.Builder().setNetworkName(ssid).setPassphrase(pass)
+                // the channel it's on saves scanning all of them
+                .apply { if (frequency > 0) setGroupOperatingFrequency(frequency) }
+                .enablePersistentMode(false)
+                .build()
             mgr.connect(ch, cfg, object : WifiP2pManager.ActionListener {
-                override fun onSuccess() { log("connect started"); waitForGroup() }
-                override fun onFailure(r: Int) { log("connect failed $r"); done(null, "connect failed $r") }
-            })
-        }
-
-        fun look() {
-            if (connecting) return
-            mgr.requestPeers(ch) { peers ->
-                val d = peers?.deviceList?.firstOrNull { it.deviceName.startsWith(name, ignoreCase = true) }
-                when {
-                    d != null -> connect(d)
-                    ++tries < 40 -> main.postDelayed({ look() }, 500)
-                    else -> { log("not found: ${peers?.deviceList?.map { it.deviceName }}"); done(null, "not found") }
+                override fun onSuccess() { log("joining $ssid"); waitForGroup(System.currentTimeMillis() + 20_000) }
+                override fun onFailure(r: Int) {
+                    // BUSY right after another group closed: it passes
+                    if (tries++ < 4) { log("connect failed $r"); main.postDelayed({ connect() }, 600) } else fail("couldn't join ($r)")
                 }
-            }
-        }
-
-        val discover = {
-            mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
-                override fun onSuccess() { log("discovering"); look() }
-                override fun onFailure(r: Int) { log("discover failed $r"); done(null, "discover failed $r") }
             })
         }
-        // a leftover group or connect attempt keeps the P2P stack busy: leave/clear it first
-        val clear = object : WifiP2pManager.ActionListener {
-            override fun onSuccess() { discover() }
-            override fun onFailure(r: Int) { discover() }
-        }
-        mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() { mgr.cancelConnect(ch, clear) }
-            override fun onFailure(r: Int) { mgr.cancelConnect(ch, clear) }
-        })
+        fun begin(waited: Int) { if (starting && waited < 50) main.postDelayed({ begin(waited + 1) }, 100) else mgr.requestGroupInfo(ch) { g ->
+            when {
+                g != null && !g.isGroupOwner && g.networkName == ssid -> { log("still on it"); waitForGroup(System.currentTimeMillis() + 2_000) }
+                g != null -> mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() { connect() }
+                    override fun onFailure(r: Int) { connect() }
+                })
+                else -> connect()
+            }
+        } }
+        begin(0)
+    }
+
+    fun leave(ctx: Context, req: Long) {
+        if (!guests.remove(req) || guests.isNotEmpty()) return
+        leaveLater?.let { main.removeCallbacks(it) }
+        val r = Runnable { leaveLater = null; leaveNow(ctx) }
+        leaveLater = r
+        main.postDelayed(r, 60_000)
+    }
+
+    /** Off a group that turned out dead, so the next try joins afresh. */
+    fun leaveNow(ctx: Context) {
+        if (guests.isNotEmpty() || guestOf == null) return
+        guestOf = null
+        leaveLater?.let { main.removeCallbacks(it); leaveLater = null }
+        val mgr = ctx.getSystemService(WifiP2pManager::class.java) ?: return
+        val ch = hostCh ?: return
+        mgr.cancelConnect(ch, null)
+        mgr.requestGroupInfo(ch) { g -> if (g != null && !g.isGroupOwner) { mgr.removeGroup(ch, null); Log.i(TAG, "left ${g.networkName}") } }
     }
 }

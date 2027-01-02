@@ -262,11 +262,6 @@ fun DriftUi() {
             Column(Modifier.fillMaxSize().systemBarsPadding()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                     T("drift", 17.sp, weight = 600, tracking = (-0.02).em)
-                    // Blitz unlocked for this transfer: a small bolt pops in beside the wordmark
-                    if (r is Route.Xfer && r.t.share in Blitz.unlocked) {
-                        Spacer(Modifier.width(6.dp))
-                        BlitzMark(r.t.share, p.fg, Modifier.size(width = 10.dp, height = 14.dp))
-                    }
                     Spacer(Modifier.weight(1f))
                     StatusLine(r)
                     IconButton("Activity", { activity = true }, Modifier.offset(x = 10.dp)) { PulseIcon(p.g1) }
@@ -342,15 +337,6 @@ private fun StageLabels(r: Route, m: StageModel, peerName: String?, base: Palett
         val cy = with(density) { (if (m.cy.isNaN()) constraints.maxHeight / 2f else m.cy).toDp() }
         fun Modifier.at(x: androidx.compose.ui.unit.Dp, y: androidx.compose.ui.unit.Dp) =
             offset { androidx.compose.ui.unit.IntOffset(x.roundToPx(), y.roundToPx()) }
-        // Blitz: seven quick taps on the ring (no ripple, no hint: it's an easter egg)
-        if (r is Route.Xfer && r.t.state == TState.Xfer) {
-            val share = r.t.share
-            Box(
-                Modifier.at(cx - 90.dp, cy - 90.dp).size(180.dp)
-                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { Blitz.tap(share) },
-            )
-        }
-
         // the other device's name, right of its drop, riding Ink's bob
         if (m.peer > 0.01f && m.puff < 0.01f && !peerName.isNullOrEmpty()) {
             val bob = if (Drift.look == Look.Ink && !m.reduced) (2.2f * kotlin.math.sin(time * 1.3f + 0.4f)).dp else 0.dp
@@ -608,7 +594,7 @@ private fun Pick() {
     // Only this side can notice.
     var long by remember { mutableStateOf(false) }
     LaunchedEffect(Drift.devices.isEmpty()) { long = false; if (Drift.devices.isEmpty()) { delay(12_000); long = true } }
-    if (long) T("PC not showing up? On it, open Drift Settings and press Restart Bluetooth.", 13.sp, p.g1)
+    if (long) T("Not showing up? On a phone, keep Drift open and visible. On a PC, press Restart Bluetooth in Drift Settings.", 13.sp, p.g1)
     // more files while choosing a device: they join the ones already chosen
     val more = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         val box = Drift.outbox
@@ -682,10 +668,6 @@ private fun Xfer(t: Transfer) {
         // Hide: back to home while this keeps going (send more meanwhile, as on the desktop)
         Pill("Hide") { hidden += t.share }
         Pill("Cancel") { Drift.cancel(t) }
-        if (t.share in Blitz.unlocked && t.state == TState.Xfer) {
-            val ctx = LocalContext.current
-            Pill("Blitz", primary = true) { Blitz.run(ctx, t) }
-        }
     }
 }
 
@@ -871,7 +853,7 @@ private fun SettingsSheet(close: () -> Unit, onPage: (Boolean) -> Unit) {
             Setting("Link details", if (Drift.linkDetails) "On" else "Off", "Shows how each transfer travels: Bluetooth, Wi-Fi Direct or your network.") {
                 Drift.showLinkDetails(!Drift.linkDetails)
             }
-            Setting("Wi-Fi Direct", "Reset pairing", "If a PC's direct link stops connecting. Your phone asks once more next time.") {
+            Setting("Wi-Fi Direct", "Reset pairing", "If a direct link stops connecting. Your phone asks once more next time.") {
                 P2p.resetPairing(ctx)
                 Drift.notice = Notice("Wi-Fi Direct reset", "The next PC that connects asks you once.")
             }
@@ -1125,7 +1107,7 @@ private fun linkDetail(medium: String?) = when (medium ?: "bluetooth") {
     "lan" -> "Wi-Fi LAN"
     "hotspot" -> "Hotspot"
     "direct" -> "Wi-Fi Direct"
-    "phone_hosted" -> "Phone's Wi-Fi Direct"
+    "phone_hosted" -> "Wi-Fi Direct"
     "same_hotspot" -> "Your hotspot"
     "dual" -> "Wi-Fi Direct + Wi-Fi"
     else -> medium!!

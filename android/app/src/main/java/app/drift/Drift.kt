@@ -173,7 +173,7 @@ object Drift {
         core = c
         checkForUpdate()
         multicast = (app.getSystemService(Context.WIFI_SERVICE) as WifiManager)
-            .createMulticastLock("drift-mdns").apply { setReferenceCounted(false); acquire() }
+            .createMulticastLock("drift-mdns").apply { setReferenceCounted(false) }
         downloadDir.mkdirs()
         val cfg = JSONObject()
             .put("device_name", name)
@@ -315,7 +315,14 @@ object Drift {
         VisibleService.visibilityChanged()
     }
 
+    /** Hearing the network's announcements keeps the Wi-Fi chip awake: only while visible or looking. */
+    private fun listenOnNetwork() {
+        val m = multicast ?: return
+        runCatching { if (scanning || (visible && !paused)) m.acquire() else m.release() }
+    }
+
     private fun applyVisibility() {
+        listenOnNetwork()
         val v = if (paused) Visibility.Hidden else visibility
         android.util.Log.i("Drift", "visibility $v (picked $visibility, in front ${DriftApp.inFront})")
         cmd("visibility", "everyone" to (v == Visibility.TenMinutes || v == Visibility.Always), "trusted" to (v == Visibility.Trusted))
@@ -357,12 +364,19 @@ object Drift {
     }
 
     // what the core last asked of Bluetooth, to replay once permission is granted (first launch)
-    private var lastListen: Triple<String, Int, ByteArray>? = null
-    private var lastAdvert: ByteArray? = null
+    private var lastListen: JSONObject? = null
+    private var lastAdvert: Pair<ByteArray?, ByteArray?> = null to null
+
+    private fun listen() {
+        val e = lastListen ?: return
+        val port = e.getInt("port")
+        Bluetooth.listen(app, e.getString("uuid"), port, Bluetooth.hex(e.getString("token")))
+        Bluetooth.listenChannel(app, port, Bluetooth.hex(e.getString("channel_token"))) { psm -> cmd("bt_channel", "psm" to psm) }
+    }
 
     fun permissionsChanged() {
-        lastListen?.let { (uuid, port, token) -> runCatching { Bluetooth.listen(app, uuid, port, token) } }
-        runCatching { Bluetooth.advertise(app, lastAdvert) }
+        runCatching { listen() }
+        runCatching { Bluetooth.advertise(app, lastAdvert.first, lastAdvert.second) }
         if (scanning) runCatching {
             Bluetooth.stopScan(app)
             Bluetooth.startScan(app) { data, from -> cmd("ble_seen", "data" to data.joinToString("") { "%02x".format(it) }, "address" to from) }
@@ -372,6 +386,7 @@ object Drift {
     fun scan(on: Boolean) {
         if (scanning == on) return
         scanning = on
+        listenOnNetwork()
         if (!on) devices.clear()
         cmd("scan", "on" to on)
         // Quick Share adverts heard over BLE go to the core (it parses them, like on Windows)
@@ -442,16 +457,13 @@ object Drift {
         notice = when {
             wifi?.isWifiEnabled == false -> Notice("Wi-Fi is off", "This transfer is stuck on Bluetooth. Turn Wi-Fi on for a direct link; you don't need to join a network.",
                 lasting = true, action = "Turn on" to { notice = null; open(Settings.Panel.ACTION_WIFI) })
-            hotspotOn() -> Notice("Your hotspot is on", "It blocks a direct link, so this is on Bluetooth. Turn it off, or connect the PC to it.",
+            hotspotOn() -> Notice("Your hotspot is on", "It blocks a direct link, so this is on Bluetooth. Turn it off, or connect ${t.peer} to it.",
                 lasting = true, action = "Hotspot" to { notice = null; if (open("android.settings.TETHER_SETTINGS").isFailure) open(Settings.ACTION_WIRELESS_SETTINGS) })
             else -> Notice("Still on Bluetooth", "If you're asked to connect to ${t.peer}, accept it for a direct link. Otherwise check Wi-Fi is on on both devices.", lasting = true)
         }
     }
 
-    /**
-    * A fast link that stays slow (under 8 MB/s for 10 s, on a big enough file): usually distance. On a
-    * hotspot, Wi-Fi 6 mode can do it too (measured: ~3 MB/s on Wi-Fi 6, 82 MB/s on Wi-Fi 5).
-    */
+    /** A fast link that stays slow (under 8 MB/s for 10 s, on a big enough file): usually distance. */
     private const val SLOW_LINK = "Slow link:"
     private const val WIFI_OFF = "Wi-Fi is off"
     private fun checkSlowLink(t: Transfer) {
@@ -464,16 +476,10 @@ object Drift {
         // on Wi-Fi it's often only on its way to a direct link, which can take half a minute
         if (now - t.slowSince < if (m == "lan") 45_000 else 10_000) return
         t.warnedWeak = true
-        val hotspot = m == "same_hotspot" || m == "hotspot" || hotspotOn()
         notice = Notice(
             "$SLOW_LINK you may be too far from ${t.peer}",
-            "Move the devices closer." + if (hotspot) " (On a hotspot, Wi-Fi 6 can slow it down too: set the hotspot to Wi-Fi 5.)" else "",
+            "Move the devices closer.",
             lasting = true,
-            action = if (hotspot) "Hotspot" to {
-                notice = null
-                runCatching { app.startActivity(Intent("android.settings.TETHER_SETTINGS").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-                Unit
-            } else null,
         )
     }
 
@@ -678,22 +684,22 @@ object Drift {
             "wifi_leave" -> Wifi.leave(app, e.getLong("req"))
             "p2p_host" -> {
                 val req = e.getLong("req")
-                if (app.getSystemService(WifiManager::class.java)?.isWifiEnabled == false) {
-                    // no direct link without Wi-Fi: say so now, not after a minute on Bluetooth
-                    cmd("p2p_hosted", "req" to req, "error" to "Wi-Fi is off")
-                    transfers.filter { it.state == TState.Waiting || it.state == TState.Xfer }.forEach { it.warnedSlow = true }
-                    notice = Notice(WIFI_OFF, "This will go over Bluetooth, which is slow. Turn Wi-Fi on and Drift switches to it.",
-                        lasting = true, action = "Turn on" to {
-                            notice = null
-                            runCatching { app.startActivity(Intent(Settings.Panel.ACTION_WIFI).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-                            Unit
-                        })
-                } else P2p.serve(app, req) { c, err ->
+                if (wifiOff()) cmd("p2p_hosted", "req" to req, "error" to "Wi-Fi is off")
+                else P2p.serve(app, req) { c, err ->
                     cmd("p2p_hosted", "req" to req, "ssid" to c?.ssid, "password" to c?.password,
                         "device_name" to c?.deviceName, "frequency" to c?.frequency, "error" to err)
                 }
             }
             "p2p_unhost" -> P2p.unserve(app, e.getLong("req"))
+            "p2p_join" -> {
+                val req = e.getLong("req")
+                if (wifiOff()) cmd("p2p_joined", "req" to req, "error" to "Wi-Fi is off")
+                else P2p.join(app, req, e.getString("ssid"), e.getString("password"), e.optInt("frequency")) { host, ip, err ->
+                    cmd("p2p_joined", "req" to req, "host" to host, "ip" to ip, "error" to err)
+                }
+            }
+            "p2p_leave" -> P2p.leave(app, e.getLong("req"))
+            "p2p_drop" -> P2p.leaveNow(app)
             "wifi_connect" -> {
                 val conn = e.getLong("conn")
                 Wifi.connect(e.getLong("req"), e.getString("ip"), e.getInt("port")) { fd, err ->
@@ -701,13 +707,13 @@ object Drift {
                 }
             }
             "bt_advertise" -> {
-                lastAdvert = e.optString("data").takeIf { !e.isNull("data") && it.isNotEmpty() }?.let { Bluetooth.hex(it) }
-                Bluetooth.advertise(app, lastAdvert)
+                fun bytes(k: String) = e.optString(k).takeIf { !e.isNull(k) && it.isNotEmpty() }?.let { Bluetooth.hex(it) }
+                lastAdvert = bytes("data") to bytes("long")
+                Bluetooth.advertise(app, lastAdvert.first, lastAdvert.second)
             }
             "bt_listen" -> {
-                val l = Triple(e.getString("uuid"), e.getInt("port"), Bluetooth.hex(e.getString("token")))
-                lastListen = l
-                Bluetooth.listen(app, l.first, l.second, l.third)
+                lastListen = e
+                listen()
             }
             "bt_connect" -> Bluetooth.connect(app, e.getString("mac"), e.optString("uuid"), e.optInt("psm"), e.getInt("port"), Bluetooth.hex(e.getString("token")))
             "warning" -> notice = Notice(e.optString("text"), e.optString("detail").ifEmpty { null }, lasting = true)
@@ -813,6 +819,19 @@ object Drift {
             }
             "trusted" -> trusted = e.optJSONArray("devices").items { TrustedDevice(it.optString("id"), it.optString("name"), it.optBoolean("auto")) }
         }
+    }
+
+    /** No direct link without Wi-Fi: say so now, not after a minute on Bluetooth. */
+    private fun wifiOff(): Boolean {
+        if (app.getSystemService(WifiManager::class.java)?.isWifiEnabled != false) return false
+        transfers.filter { it.state == TState.Waiting || it.state == TState.Xfer }.forEach { it.warnedSlow = true }
+        notice = Notice(WIFI_OFF, "This will go over Bluetooth, which is slow. Turn Wi-Fi on and Drift switches to it.",
+            lasting = true, action = "Turn on" to {
+                notice = null
+                runCatching { app.startActivity(Intent(Settings.Panel.ACTION_WIFI).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                Unit
+            })
+        return true
     }
 
     private fun fileItem(o: JSONObject) = FileItem(o.optString("name"), o.optLong("size"), if (o.isNull("folder")) null else o.optString("folder").ifEmpty { null })

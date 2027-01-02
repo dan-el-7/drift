@@ -7,6 +7,9 @@ import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
+import android.bluetooth.le.AdvertisingSet
+import android.bluetooth.le.AdvertisingSetCallback
+import android.bluetooth.le.AdvertisingSetParameters
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
@@ -73,6 +76,7 @@ object Bluetooth {
         Thread({
             val bt: BluetoothSocket? = runCatching {
                 val a = adapter(ctx) ?: error("no Bluetooth")
+                stopScan(ctx) // at full power it leaves the radio no time to connect
                 runCatching { a.cancelDiscovery() }
                 val s = if (psm > 0) (heard[mac] ?: a.getRemoteDevice(mac)).createInsecureL2capChannel(psm)
                 else a.getRemoteDevice(mac).createInsecureRfcommSocketToServiceRecord(UUID.fromString(uuid))
@@ -112,21 +116,25 @@ object Bluetooth {
     // ------------------------------------------------------------ being found (receiving)
 
     private var advertising: AdvertiseCallback? = null
+    private var advertisingLong: AdvertisingSetCallback? = null
 
     // Adverts belong to the system: a frozen or stuck Drift would stay on the air for good. So each one ends
     // by itself, and Drift renews it for as long as it's awake.
     private val renewer = android.os.Handler(android.os.Looper.getMainLooper())
     private const val ADVERT_MS = 180_000 // the most Android allows
 
-    /** Advertise the core's 0xFEF3 service data (null = stop). Non-connectable: PCs reach us over
-     *  Bluetooth Classic (RFCOMM), the advert only says we're here. */
-    fun advertise(ctx: Context, data: ByteArray?) {
+    /** Advertise the core's 0xFEF3 service data (null = stop). [data] is non-connectable: PCs reach us over
+     *  Bluetooth Classic (RFCOMM), the advert only says we're here. [long] has our name and the number of our
+     *  BLE channel, for other phones; only radios with extended advertising can send it. */
+    fun advertise(ctx: Context, data: ByteArray?, long: ByteArray?) {
         val adv = runCatching { adapter(ctx)?.bluetoothLeAdvertiser }.onFailure { Log.w(TAG, "advertiser: $it") }.getOrNull()
         Log.i(TAG, "advertise ${data?.size ?: "stop"} bytes, advertiser=${adv != null}")
         renewer.removeCallbacksAndMessages(null)
-        if (data != null) renewer.postDelayed({ advertise(ctx, data) }, ADVERT_MS - 20_000L)
+        if (data != null) renewer.postDelayed({ advertise(ctx, data, long) }, ADVERT_MS - 20_000L)
         advertising?.let { cb -> runCatching { adv?.stopAdvertising(cb) } }
         advertising = null
+        advertisingLong?.let { cb -> runCatching { adv?.stopAdvertisingSet(cb) } }
+        advertisingLong = null
         if (data == null || adv == null) return
         val cb = object : AdvertiseCallback() {
             override fun onStartFailure(code: Int) { Log.w(TAG, "advertise failed $code") }
@@ -140,6 +148,29 @@ object Bluetooth {
             .build()
         val ad = AdvertiseData.Builder().setIncludeDeviceName(false).addServiceData(COPRESENCE, data).build()
         runCatching { adv.startAdvertising(settings, ad, cb); advertising = cb }.onFailure { Log.w(TAG, "startAdvertising: $it") }
+        if (long == null || adapter(ctx)?.isLeExtendedAdvertisingSupported != true) return
+        val set = object : AdvertisingSetCallback() {
+            override fun onAdvertisingSetStarted(s: AdvertisingSet?, txPower: Int, status: Int) { Log.i(TAG, "advertising with a channel: status $status") }
+        }
+        val p = AdvertisingSetParameters.Builder()
+            .setLegacyMode(false).setConnectable(true).setScannable(false)
+            .setInterval(AdvertisingSetParameters.INTERVAL_LOW).setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MEDIUM)
+            .build()
+        val wide = AdvertiseData.Builder().setIncludeDeviceName(false).addServiceData(COPRESENCE, long).build()
+        runCatching { adv.startAdvertisingSet(p, wide, null, null, null, ADVERT_MS / 10, 0, set); advertisingLong = set }
+            .onFailure { Log.w(TAG, "startAdvertisingSet: $it") }
+    }
+
+    private var channel: BluetoothServerSocket? = null
+
+    /** Take BLE channels too (from phones: no address to know, no pairing). [ready] gets its number, for the advert. */
+    fun listenChannel(ctx: Context, port: Int, token: ByteArray, ready: (Int) -> Unit) {
+        runCatching { channel?.close() }
+        val ss = runCatching { adapter(ctx)?.listenUsingInsecureL2capChannel() }
+            .onFailure { Log.w(TAG, "listen on a channel: $it") }.getOrNull() ?: return
+        channel = ss
+        bridgeAll(ss, port, token)
+        ready(ss.psm)
     }
 
     private var server: BluetoothServerSocket? = null
@@ -151,6 +182,10 @@ object Bluetooth {
         val ss = runCatching { adapter(ctx)?.listenUsingInsecureRfcommWithServiceRecord("Drift", UUID.fromString(uuid)) }
             .onFailure { Log.w(TAG, "listen: $it") }.getOrNull() ?: return
         server = ss
+        bridgeAll(ss, port, token)
+    }
+
+    private fun bridgeAll(ss: BluetoothServerSocket, port: Int, token: ByteArray) {
         Thread({
             while (true) {
                 val bt = runCatching { ss.accept() }.getOrNull() ?: break

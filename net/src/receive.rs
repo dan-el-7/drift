@@ -23,6 +23,22 @@ use crate::health::Health;
 use crate::mode::Mode;
 use crate::upgrade::{Platform, Rung, Timeouts, Upgrader};
 
+/// Whether the app trusts the device with this key.
+#[derive(Clone)]
+pub struct Trusts(pub Arc<dyn Fn(&drift_core::trust::PeerKey) -> bool + Send + Sync>);
+
+impl Default for Trusts {
+    fn default() -> Self {
+        Trusts(Arc::new(|_| false))
+    }
+}
+
+impl std::fmt::Debug for Trusts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Trusts")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ReceiveConfig {
     pub download_dir: PathBuf,
@@ -34,6 +50,9 @@ pub struct ReceiveConfig {
     pub share: u64,
     /// The share came in over Bluetooth.
     pub bluetooth: bool,
+    /// The share came in over a Wi-Fi Direct group the sender hosts, still up from the last one. Hosting our own
+    /// would close it under the share, so a phone asks to go on using that one.
+    pub on_their_group: bool,
     /// Shared across connections (failure catalogue F6).
     pub health: Arc<Health>,
     pub timeouts: Timeouts,
@@ -43,6 +62,8 @@ pub struct ReceiveConfig {
     /// Notified when the user cancels on the PC: the phone is told (sharing CANCEL) and the
     /// connection closes cleanly.
     pub cancel: Option<Arc<tokio::sync::Notify>>,
+    /// For a device it trusts, the direct link is set up before the user said yes.
+    pub trusts: Trusts,
 }
 
 /// Windows: tag a received file as coming from another device (zone 3, "Internet"), like a browser
@@ -143,13 +164,17 @@ pub(crate) fn drift_ladder(configured: &[Rung], peer: Option<&drift_core::endpoi
     // improvable, still supported): a busy LAN link starves the Direct setup (Windows holds its
     // scans while the adapter is busy; the phone barely listens), so 200 MB stayed on LAN at
     // 9.8 MB/s (21 s) instead of ~11 s via Direct. NOTES.md.
-    let (lan_first, direct) = if cfg!(target_os = "android") {
-        (Some(Rung::Lan), Some(Rung::PcHostedDirect)) // we are the phone: host LAN, then our group
+    let (lan_first, mut direct) = if cfg!(target_os = "android") {
+        (Some(Rung::Lan), vec![Rung::PcHostedDirect]) // we are the phone: host LAN, then our group
     } else if info.device_type == drift_core::endpoint::DeviceType::Phone {
-        (Some(Rung::PeerHostedLan), Some(Rung::PhoneHosted))
+        (Some(Rung::PeerHostedLan), vec![Rung::PhoneHosted])
     } else {
-        (configured.contains(&Rung::Lan).then_some(Rung::Lan), None)
+        (configured.contains(&Rung::Lan).then_some(Rung::Lan), vec![])
     };
+    // Two phones: if the sender can't join ours (Drift before 0.5), it hosts and we join.
+    if cfg!(target_os = "android") && info.device_type == drift_core::endpoint::DeviceType::Phone {
+        direct.push(Rung::PhoneHosted);
+    }
     // From Bluetooth, the network is a step towards the direct link: it's there in a moment and carries
     // data while Windows takes its 5-25 s to find the phone. (Keeping it quiet meanwhile didn't help: 12 s
     // against 13 s to join, NOTES.md.)
@@ -181,6 +206,25 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
         .map(|i| dir.join(format!("{stem} ({i}){ext}")))
         .find(|p| !p.exists() && !PathBuf::from(format!("{}.part", p.display())).exists())
         .unwrap()
+}
+
+/// Move a finished file to its name, or to the next free one if something took that meanwhile: never over it.
+async fn place(part: &Path, dest: PathBuf) -> Result<PathBuf> {
+    let (dir, name) = (dest.parent().unwrap_or(Path::new("")).to_path_buf(), dest.file_name().unwrap_or_default().to_string_lossy().into_owned());
+    let mut dest = dest;
+    loop {
+        // the name is ours once this succeeds; the move then replaces our own empty file
+        match tokio::fs::OpenOptions::new().write(true).create_new(true).open(&dest).await {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => dest = unique_path(&dir, &name),
+            Err(e) => return Err(e).with_context(|| format!("create {}", dest.display())),
+        }
+    }
+    if let Err(e) = tokio::fs::rename(part, &dest).await {
+        let _ = tokio::fs::remove_file(&dest).await;
+        return Err(e).with_context(|| format!("name {}", dest.display()));
+    }
+    Ok(dest)
 }
 
 /// Dual mode's second link, on this side.
@@ -257,6 +301,9 @@ pub async fn run(
     let mut ladder = drift_ladder(&cfg.ladder, peer.info.as_ref(), single_hop, step);
     if ladder.contains(&Rung::PhoneHosted) && !platform.can_join().await {
         ladder.retain(|r| *r != Rung::PhoneHosted);
+    }
+    if cfg.on_their_group {
+        ladder.retain(|r| *r != Rung::PcHostedDirect);
     }
     // the same the other way round: a sender that can't join a direct link doesn't list it
     if cfg!(target_os = "android") && !peer.supports(nc::connection_request_frame::Medium::WifiDirect) {
@@ -455,6 +502,9 @@ pub async fn run(
                 }
             };
 
+            if let Some(k) = session.peer_key() && (cfg.trusts.0)(k) {
+                upgrader.set_trusted();
+            }
             if taken_over.is_none() && session.state() == State::Receiving && let Some((id, _)) = session.drift().share() {
                 taken_over = Some(resume::running(*id, secret));
             }
@@ -553,7 +603,7 @@ pub async fn run(
                             of.file.flush().await?;
                             crate::stats::report("receive pipeline", of.bytes, of.started.elapsed());
                             drop(of.file);
-                            tokio::fs::rename(&of.part, &of.dest).await?;
+                            of.dest = place(&of.part, of.dest).await?;
                             mark_of_the_web(&of.dest).await;
                             kept.insert(payload_id, Kept::Saved);
                             let _ = events.send(ReceiveEvent::FileSaved { path: of.dest, bytes: of.bytes, index: order.iter().position(|i| *i == payload_id).unwrap_or(0) });
@@ -678,6 +728,20 @@ mod folder_tests {
         assert_eq!(folder_for(&dir, None, &mut HashMap::new()), dir);
         assert_eq!(sanitize_kept(".git"), ".git");
         assert_eq!(sanitize_kept("../x"), "x");
+    }
+
+    #[tokio::test]
+    async fn a_file_that_appeared_meanwhile_is_kept() {
+        let dir = std::env::temp_dir().join(format!("drift-place-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (part, dest) = (dir.join("a.txt.part"), dir.join("a.txt"));
+        std::fs::write(&part, "new").unwrap();
+        std::fs::write(&dest, "theirs").unwrap();
+        let got = place(&part, dest.clone()).await.unwrap();
+        assert_eq!(got, dir.join("a (1).txt"));
+        assert_eq!((std::fs::read(&dest).unwrap(), std::fs::read(&got).unwrap()), (b"theirs".to_vec(), b"new".to_vec()));
+        assert!(!part.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(windows)]

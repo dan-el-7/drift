@@ -365,70 +365,11 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    // ----------------------------------------------------------------- Blitz (easter egg)
-    private readonly List<long> _blitzTaps = new();
-    private readonly HashSet<ulong> _blitzUnlocked = new();
-    private long _blitzAt;
-    /// The Wi-Fi network Blitz took us off, to reconnect when the transfer ends.
-    private string? _blitzProfile;
-
-    private void OnBlitzTap(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
-    {
-        if (_route != Route.Transfer || _focus is not { State: TState.Xfer } t || _blitzUnlocked.Contains(t.Share)) return;
-        var now = _clock.ElapsedMilliseconds;
-        _blitzTaps.RemoveAll(x => now - x > 3000);
-        _blitzTaps.Add(now);
-        if (_blitzTaps.Count < 7) return;
-        _blitzTaps.Clear();
-        _blitzUnlocked.Add(t.Share);
-        _blitzAt = now;
-        RenderFooter(false);
-    }
-
-    /// Free the radio of the side that splits its airtime. On a Wi-Fi Direct link that's this PC (its
-    /// Wi-Fi network on one channel, the phone's group on another): drop our Wi-Fi for the transfer
-    /// (no admin needed) and reconnect when it ends. On the phone's own hotspot the phone is the one.
-    private void RunBlitz(Transfer t)
-    {
-        if (t.Medium == "same_hotspot") { ShowNotice("Blitz is on the phone's side here", "On the phone: turn Wi-Fi off for this transfer. Its hotspot then runs at full speed.", 7000); return; }
-        if (!IsDirect(t.Medium)) { ShowNotice("Blitz needs a direct link", "This transfer runs over your network or Bluetooth.", 5000); return; }
-        try
-        {
-            var o = Netsh("wlan show interfaces");
-            var line = o.Split('\n').FirstOrDefault(l => l.TrimStart().StartsWith("Profile ") || l.TrimStart().StartsWith("Profile\t"));
-            var profile = line?.Split(':', 2).ElementAtOrDefault(1)?.Trim();
-            if (string.IsNullOrEmpty(profile)) { ShowNotice("Already at full speed", "This PC isn't on another Wi-Fi network.", 5000); return; }
-            _blitzProfile = profile;
-            Netsh("wlan disconnect");
-            ShowNotice("Blitz: Wi-Fi off for this transfer", $"The direct link gets the whole radio. Back on {profile} when it's done.", 6000);
-        }
-        catch { ShowNotice("Couldn't turn Wi-Fi off", "Try it from Quick Settings instead.", 6000); }
-    }
-
-    private void EndBlitz()
-    {
-        if (_blitzProfile is not { } p) return;
-        _blitzProfile = null;
-        try { Netsh($"wlan connect name=\"{p}\""); } catch { }
-    }
-
-    private static string Netsh(string args)
-    {
-        using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("netsh", args)
-        {
-            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
-        })!;
-        var o = proc.StandardOutput.ReadToEnd();
-        proc.WaitForExit(5000);
-        return o;
-    }
-
     private void Finish(Transfer t, TState state, string? msg)
     {
         if (!t.Active) return; // the core also reports the end of a share the user already ended here
         HideSlowNotice();
         _notices?.Remove(t.Share);
-        EndBlitz();
         if (!InFront)
         {
             if (state == TState.Done && t.Incoming && t.TextOnly && t.TextBody != null) _notices?.TextReceived(t.Share, $"{t.Title} from {t.Peer}", t.TextBody, t.IsLink);
@@ -578,7 +519,6 @@ public sealed partial class MainWindow : Window
                 p = XferLine(t);
                 acts.Add(Pill("Hide", false, Back));
                 acts.Add(Pill("Cancel", false, () => _core.Cancel(t.Share)));
-                if (_blitzUnlocked.Contains(t.Share) && t.State == TState.Xfer) acts.Add(Pill("Blitz", true, () => RunBlitz(t)));
                 break;
             case Route.Done when t is { Incoming: true, TextOnly: true }:
             {
@@ -732,7 +672,7 @@ public sealed partial class MainWindow : Window
             t.WarnedWeak = true;
             var hotspot = t.Medium is "same_hotspot" or "hotspot";
             ShowNotice($"{SlowLink} you may be too far from {t.Peer}",
-                "Move the devices closer." + (hotspot ? " (On the phone's hotspot, Wi-Fi 6 can slow it down too: set the hotspot to Wi-Fi 5.)" : ""), 12000);
+                "Move the devices closer.", 12000);
         }
     }
 
@@ -1930,24 +1870,6 @@ public sealed partial class MainWindow : Window
             }
 
         // title-bar meta: visibility at home, the live link while a transfer is on screen
-        // Blitz: the hit area rides the ring; the mark draws on, fills, swells once, then stays
-        BlitzHit.Visibility = _route == Route.Transfer && f is { State: TState.Xfer } ? Visibility.Visible : Visibility.Collapsed;
-        Canvas.SetLeft(BlitzHit, _m.Cx - 90);
-        Canvas.SetTop(BlitzHit, _m.Cy - 90);
-        var markOn = _route == Route.Transfer && f != null && _blitzUnlocked.Contains(f.Share);
-        BlitzMark.Visibility = markOn ? Visibility.Visible : Visibility.Collapsed;
-        if (markOn)
-        {
-            BlitzMark.Margin = new Thickness(8 + Mark.ActualWidth + 6, 0, 0, 1);
-            var ms = (_clock.ElapsedMilliseconds - _blitzAt) * (_m.Reduced ? 100 : 1);
-            var draw = Sp.Clamp(ms / 420.0);
-            var fill = Sp.Clamp((ms - 420) / 140.0);
-            var flash = ms < 560 ? 0 : ms < 670 ? (ms - 560) / 110.0 : Sp.Clamp(1 - (ms - 670) / 420.0);
-            BlitzMark.StrokeDashArray = new DoubleCollection { 40, 40 };
-            BlitzMark.StrokeDashOffset = 40 * (1 - draw);
-            BlitzMark.Fill = fill > 0 ? new SolidColorBrush(Windows.UI.Color.FromArgb((byte)(255 * fill), D.Fg.R, D.Fg.G, D.Fg.B)) : null;
-            BlitzScale.ScaleX = BlitzScale.ScaleY = 1 + 0.3 * flash;
-        }
         Meta.Text = _route switch
         {
             Route.Done when f != null && _s.Details && f.Medium != "bluetooth" => LinkDetail(f).ToUpperInvariant(),

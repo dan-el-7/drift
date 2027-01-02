@@ -181,6 +181,7 @@ async fn main() -> Result<()> {
         download_dir: downloads().join("Drift"),
         ladder: Config::default_ladder(),
         device_key: None,
+        trusts: Default::default(),
         trusted_only: false,
     };
     let mut yes = false;

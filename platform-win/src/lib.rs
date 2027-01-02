@@ -21,6 +21,39 @@ pub fn wifi_direct_device_name() -> Option<String> {
     std::env::var("COMPUTERNAME").ok()
 }
 
+/// A Windows program by its full path (not whatever goes by that name on the PATH), without a console window.
+fn system(exe: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let mut c = std::process::Command::new(std::path::Path::new(&root).join("System32").join(exe));
+    c.creation_flags(0x0800_0000);
+    c
+}
+
+const POWERSHELL: &str = r"WindowsPowerShell\v1.0\powershell.exe";
+
+/// Run a script; what it printed.
+fn powershell(script: &str) -> Result<String> {
+    let out = system(POWERSHELL).args(["-NoProfile", "-NonInteractive", "-Command", script]).output()?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Run a program as administrator (one UAC prompt) and wait for it. False: declined, or it failed.
+fn elevated(exe: &std::path::Path, args: &str) -> Result<bool> {
+    let quote = |s: &str| s.replace('\'', "''"); // in a single-quoted PowerShell string
+    let ps = format!(
+        "$p = Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",
+        quote(&exe.to_string_lossy()),
+        quote(args)
+    );
+    Ok(system(POWERSHELL).args(["-NoProfile", "-NonInteractive", "-Command", &ps]).status()?.success())
+}
+
+/// `powershell`, as administrator. No double quotes in `script`.
+fn elevated_powershell(script: &str) -> Result<bool> {
+    elevated(system(POWERSHELL).get_program().as_ref(), &format!("-NoProfile -Command \"{script}\""))
+}
+
 #[derive(Default)]
 pub struct WinPlatform;
 
@@ -51,9 +84,10 @@ impl Platform for WinPlatform {
             let link = wfd::join_group(&offer.device_name, &offer.pin, Duration::from_secs(30)).await?;
             // the group's gateway must never become our default route (F5): fix the port once, off
             // the transfer's path
-            tokio::task::spawn_blocking(|| match routes::ensure_ignore_default_routes() {
-                Ok(n) if n > 0 => tracing::info!(n, "Wi-Fi Direct ports now ignore group default routes"),
-                Ok(_) => {}
+            let ip = link.local_ip.clone();
+            tokio::task::spawn_blocking(move || match routes::ensure_ignore_default_routes(&ip) {
+                Ok(true) => tracing::info!("the Wi-Fi Direct port now ignores group default routes"),
+                Ok(false) => {}
                 Err(e) => tracing::warn!("default-route guard: {e:#}"),
             });
             Ok(JoinedGroup { remote_ip: link.remote_ip.clone(), local_ip: link.local_ip.clone(), guard: Box::new(WarmLink(Some(link), using)) })

@@ -7,7 +7,6 @@
 //! the exe path, so it sticks across updates and builds: one prompt per PC.
 //! See CLAUDE.md "Firewall (decided)".
 
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, bail};
@@ -25,7 +24,7 @@ fn ports() -> String {
 
 /// True if our rule exists in its current form (the hosted ports).
 pub fn rule_exists() -> Result<bool> {
-    let out = { use std::os::windows::process::CommandExt; let mut c = Command::new("netsh"); c.creation_flags(0x0800_0000); c }
+    let out = crate::system("netsh.exe")
         .args(["advfirewall", "firewall", "show", "rule", &format!("name={RULE_NAME}"), "verbose"])
         .output()?;
     if !out.status.success() {
@@ -50,14 +49,8 @@ pub fn ensure() -> Result<()> {
          netsh advfirewall firewall add rule name=\"{RULE_NAME}\" dir=in action=allow protocol=TCP localport={} profile=public remoteip={GROUP_SUBNETS}",
         ports()
     );
-    // PowerShell single-quoted literal: escape ' exactly once.
-    let ps = format!(
-        "$p = Start-Process -FilePath cmd -ArgumentList '{}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",
-        cmdline.replace('\'', "''")
-    );
     tracing::info!("adding firewall rule {RULE_NAME:?} (UAC prompt)");
-    let status = { use std::os::windows::process::CommandExt; let mut c = Command::new("powershell"); c.creation_flags(0x0800_0000); c }.args(["-NoProfile", "-NonInteractive", "-Command", &ps]).status()?;
-    if !status.success() || !rule_exists()? {
+    if !crate::elevated(crate::system("cmd.exe").get_program().as_ref(), &cmdline)? || !rule_exists()? {
         bail!("firewall rule was not added (UAC declined?)");
     }
     ENSURED.store(true, Ordering::Relaxed);

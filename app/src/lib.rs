@@ -22,11 +22,32 @@ pub use drift_net::Medium;
 /// decides what to advertise; the app accepts RFCOMM links and hands them in via `bt_incoming`.
 pub struct ExternalBt {
     /// Some(0xFEF3 service data) to start advertising it, None to stop.
-    pub advertise: Box<dyn Fn(Option<Vec<u8>>) + Send + Sync>,
+    pub advertise: Box<dyn Fn(Option<Adverts>) + Send + Sync>,
+}
+
+/// What a phone puts on the air.
+#[derive(Clone)]
+pub struct Adverts {
+    /// Short and nameless, which every radio can send: devices that trust us recognise the hint and call over
+    /// Bluetooth Classic.
+    pub short: Vec<u8>,
+    /// Long (extended advertising), for a BLE channel whose number the app adds (`ble::with_psm`): with our name
+    /// when we're visible to everyone. How another phone finds this one without a shared network.
+    pub long: Option<Vec<u8>>,
 }
 static EXTERNAL_BT: std::sync::RwLock<Option<Arc<ExternalBt>>> = std::sync::RwLock::new(None);
 type Incoming = mpsc::UnboundedSender<(tokio::net::TcpStream, String)>;
 static BT_INCOMING: Mutex<Option<Incoming>> = Mutex::new(None);
+#[cfg(target_os = "android")]
+static BLE_INCOMING: Mutex<Option<Incoming>> = Mutex::new(None);
+
+/// `bt_incoming` for a link on our BLE channel.
+#[cfg(target_os = "android")]
+pub fn ble_incoming(stream: tokio::net::TcpStream, peer: String) {
+    if let Some(tx) = BLE_INCOMING.lock().unwrap().as_ref() {
+        let _ = tx.send((stream, peer));
+    }
+}
 
 pub fn set_external_bt(b: Option<Arc<ExternalBt>>) {
     *EXTERNAL_BT.write().unwrap() = b;
@@ -55,6 +76,8 @@ pub struct Config {
     pub ladder: Vec<Rung>,
     /// Drift's device key (trust between Drift devices). None = act exactly like stock.
     pub device_key: Option<Arc<drift_core::trust::DeviceKey>>,
+    /// Devices whose direct link needn't wait for a yes.
+    pub trusts: drift_net::receive::Trusts,
     /// Advertise without a name: only devices that trust us recognise the hint and list us.
     pub trusted_only: bool,
 }
@@ -218,11 +241,14 @@ fn spawn_share<S>(
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let on_their_group = peer_addr.starts_with("192.168.49.1:"); // Android's own address on a group it hosts
     let _ = events.send(ServiceEvent::Connection { id, bootstrap, peer_addr });
     let registry = shares.clone();
     let cancel = Arc::new(tokio::sync::Notify::new());
     let cancel_in = cancel.clone();
+    let mut list = shares.lock().unwrap(); // held until it's in: a share can be over before that
     let task = tokio::spawn(async move {
+        let _listed = Listed(registry, id);
         let (share_tx, mut share_rx) = mpsc::unbounded_channel();
         let fwd_events = events.clone();
         let forward = tokio::spawn(async move {
@@ -243,11 +269,12 @@ fn spawn_share<S>(
             download_dir: cfg.download_dir.clone(),
             ladder,
             bluetooth: bootstrap == Bootstrap::Bluetooth,
+            on_their_group,
             share: id,
             health: health.clone(),
             timeouts: drift_net::Timeouts::default(),
             stall_timeout: std::time::Duration::from_secs(6),
-            cancel: Some(cancel_in),
+            cancel: Some(cancel_in), trusts: cfg.trusts.clone(),
             hold_after_switch: (bootstrap == Bootstrap::Bluetooth && hold > 0).then(|| std::time::Duration::from_millis(hold)),
         };
         let result = async {
@@ -256,7 +283,7 @@ fn spawn_share<S>(
         }
         .await;
         let used_hosted = forward.await.unwrap_or(false);
-        registry.lock().unwrap().remove(&id);
+        drop(_listed);
         let _ = events.send(ServiceEvent::Finished { id, error: result.err().map(|e| format!("{e:#}")) });
         // F15: hosting a group churns the network stack; some VPNs lose DNS afterwards.
         if used_hosted {
@@ -268,7 +295,17 @@ fn spawn_share<S>(
             }
         }
     });
-    shares.lock().unwrap().insert(id, (task.abort_handle(), cancel));
+    list.insert(id, (task.abort_handle(), cancel));
+}
+
+/// A share's place in the list, given up however it ends. (One cancelled by force used to stay, and Drift
+/// counted as busy until it was restarted: no Bluetooth checks, no restart of a receiver that went deaf.)
+struct Listed(Shares, u64);
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
 }
 
 impl Drop for Service {
@@ -355,6 +392,16 @@ impl Service {
             let d = mdns_sd::ServiceDaemon::new()?;
             let host = format!("drift-{}.local.", String::from_utf8_lossy(&eid).to_lowercase());
             let txt = info.to_txt();
+            let hide = |d: &mdns_sd::ServiceDaemon, hidden: &mut Vec<std::net::Ipv4Addr>| {
+                let now = drift_net::upgrade::short_lived_addresses();
+                for ip in now.iter().filter(|ip| !hidden.contains(ip)) {
+                    tracing::info!(%ip, "a second Wi-Fi radio: not announced");
+                    let _ = d.disable_interface(std::net::IpAddr::V4(*ip));
+                }
+                *hidden = now;
+            };
+            let mut hidden = vec![];
+            hide(&d, &mut hidden);
             let svc = mdns_sd::ServiceInfo::new(
                 endpoint::SERVICE_TYPE,
                 &endpoint::mdns_instance_name(&eid),
@@ -374,6 +421,7 @@ impl Service {
                 loop {
                     let every = announce_every(cfg!(target_os = "android"), start.elapsed().as_secs());
                     tokio::time::sleep(std::time::Duration::from_secs(every)).await;
+                    hide(&d2, &mut hidden); // it can join later than the first
                     if d2.register(svc.clone()).is_err() {
                         break; // the daemon was shut down (hidden)
                     }
@@ -473,15 +521,23 @@ impl Service {
         // App-run Bluetooth (Android): a short, nameless advert. No address (Android won't give an
         // app its own), so it carries a presence hint that only devices trusting us recognise.
         let mut ext_rx = None;
+        #[cfg(target_os = "android")]
+        let mut ble_rx = {
+            let (tx, rx) = mpsc::unbounded_channel();
+            *BLE_INCOMING.lock().unwrap() = Some(tx);
+            rx
+        };
         let ext = EXTERNAL_BT.read().unwrap().clone();
         if let Some(x) = ext {
             let (tx, rx) = mpsc::unbounded_channel();
             *BT_INCOMING.lock().unwrap() = Some(tx);
             ext_rx = Some(rx);
             let adv_info = hinted(info.clone());
+            let long = if cfg.trusted_only { adv_info.encode() } else { info.encode() };
+            let long = drift_core::ble::regular_advertisement(SERVICE_ID, &eid, &long, [0; 6]).ok(); // no Classic address: Android keeps it to itself
             match drift_core::ble::fast_advertisement(&eid, &adv_info.encode()) {
-                Ok(adv) => {
-                    (x.advertise)(Some(adv));
+                Ok(short) => {
+                    (x.advertise)(Some(Adverts { short, long }));
                     #[cfg(not(windows))]
                     {
                         ble_desc = Some("fast (Drift hint)".into());
@@ -507,13 +563,13 @@ impl Service {
             let mut bt_rx = bt_rx;
             let mut ext_rx = ext_rx;
             loop {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 let on_ble = ble_rx.recv();
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
                 let on_ble = std::future::pending::<Option<(tokio::net::TcpStream, String)>>();
                 tokio::select! {
                     Some((channel, peer)) = on_ble => {
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
                         {
                             let (local, cfg, platform, health, ev, shares) = (local.clone(), cfg.clone(), platform.clone(), health.clone(), ev.clone(), shares.clone());
                             tokio::spawn(async move {
@@ -526,7 +582,7 @@ impl Service {
                                 }
                             });
                         }
-                        #[cfg(not(target_os = "linux"))]
+                        #[cfg(not(any(target_os = "linux", target_os = "android")))]
                         let _ = (channel, peer);
                     }
                     Some((stream, peer)) = async { match ext_rx.as_mut() { Some(r) => r.recv().await, None => std::future::pending().await } } => {

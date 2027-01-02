@@ -67,9 +67,11 @@ impl Route {
     /// Which to try first.
     fn rank(&self) -> u8 {
         match self {
+            // left up by the last share and about to close: rather not start on it
+            Route::Lan { addr: SocketAddr::V4(a) } if drift_net::upgrade::on_direct_link(*a.ip()) => 2,
             Route::Lan { .. } => 0,
             Route::BleChannel { .. } => 1,
-            Route::Bluetooth { .. } | Route::DriftBluetooth { .. } => 2,
+            Route::Bluetooth { .. } | Route::DriftBluetooth { .. } => 3,
         }
     }
 }
@@ -240,13 +242,14 @@ pub fn discover_with(resolver: Option<Resolver>) -> Result<(Discovery, mpsc::Unb
                                 use base64::Engine;
                                 base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(n).ok()
                             }).and_then(|b| EndpointInfo::decode(&b).ok()) else { continue };
-                            let Some(ip) = i.get_addresses_v4().into_iter().next() else { continue };
                             // visible to trusted devices only: no name, a hint those devices recognise
                             if info.name.is_none() {
                                 info.name = resolver.as_ref().and_then(|r| r(&info)).map(|(name, _)| name);
                             }
-                            let route = Route::Lan { addr: SocketAddr::new(ip.into(), i.get_port()) };
-                            if let Some(e) = roster.sighting(eid, &info, route, Instant::now()) { let _ = out_tx.send(e); }
+                            for ip in i.get_addresses_v4() {
+                                let route = Route::Lan { addr: SocketAddr::new(ip.into(), i.get_port()) };
+                                if let Some(e) = roster.sighting(eid.clone(), &info, route, Instant::now()) { let _ = out_tx.send(e); }
+                            }
                         }
                     }
                     for e in roster.expire(Instant::now()) { let _ = out_tx.send(e); }
@@ -261,7 +264,13 @@ pub fn discover_with(resolver: Option<Resolver>) -> Result<(Discovery, mpsc::Unb
                     let eid = String::from_utf8_lossy(&d.endpoint_id).into_owned();
                     let channel = d.psm.zip(from).map(|(psm, addr)| Route::BleChannel { addr, psm });
                     let route = match (d.bt_mac, channel) {
-                        (_, Some(channel)) => channel,
+                        (_, Some(channel)) => {
+                            // visible to trusted devices only: no name, a hint those devices recognise
+                            if info.name.is_none() {
+                                info.name = resolver.as_ref().and_then(|r| r(&info)).map(|(name, _)| name);
+                            }
+                            channel
+                        }
                         (Some(mac), None) => Route::Bluetooth { mac },
                         (None, None) => {
                             // a trusted Drift phone: nameless, addressless advert with our hint
@@ -350,6 +359,17 @@ async fn open_channel(addr: [u8; 6], psm: u16) -> Result<tokio::io::DuplexStream
     tokio::time::timeout(Duration::from_secs(8), hello).await.map_err(|_| anyhow::anyhow!("the BLE channel didn't answer"))?
 }
 
+/// A radio that's busy (its own Wi-Fi, other scans) can miss the first call altogether.
+async fn open_channel_twice(addr: [u8; 6], psm: u16) -> Result<tokio::io::DuplexStream> {
+    match open_channel(addr, psm).await {
+        Err(e) if cfg!(target_os = "android") => {
+            tracing::info!("trying the BLE channel again: {e:#}");
+            open_channel(addr, psm).await
+        }
+        r => r,
+    }
+}
+
 #[cfg(not(target_os = "android"))]
 async fn open_channel(_addr: [u8; 6], _psm: u16) -> Result<tokio::io::DuplexStream> {
     bail!("no BLE channels on this platform")
@@ -435,7 +455,7 @@ pub async fn send_items(
                 Ok(Err(e)) => Err(e.into()),
                 Err(_) => Err(anyhow::anyhow!("LAN connect timed out")),
             },
-            Route::BleChannel { addr, psm } => match open_channel(*addr, *psm).await {
+            Route::BleChannel { addr, psm } => match open_channel_twice(*addr, *psm).await {
                 Ok(stream) => drift_net::send::connect(stream, &local, &info, &offer).await,
                 Err(e) => Err(e),
             },
@@ -522,9 +542,11 @@ mod tests {
         see(&mut r, bt.clone());
         see(&mut r, Route::BleChannel { addr: [2; 6], psm: 128 });
         see(&mut r, lan.clone());
+        let warm = Route::Lan { addr: "192.168.49.1:1234".parse().unwrap() };
+        see(&mut r, warm.clone());
         let now = Route::BleChannel { addr: [3; 6], psm: 129 };
         let Some(NearbyEvent::Updated(d)) = see(&mut r, now.clone()) else { panic!() };
-        assert_eq!(d.routes, vec![lan, now, bt]);
+        assert_eq!(d.routes, vec![lan, now, warm, bt], "a link left from the last share is only a last resort");
     }
 
     #[test]

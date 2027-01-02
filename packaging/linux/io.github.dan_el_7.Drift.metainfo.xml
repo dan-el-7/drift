@@ -17,5 +17,5 @@
   <provides><binary>drift-gtk</binary></provides>
   <supports><control>pointing</control><control>keyboard</control><control>touch</control></supports>
   <content_rating type="oars-1.1"/>
-  <releases><release version="0.3.0" date="2026-12-30"/></releases>
+  <releases><release version="0.5.0" date="2027-01-02"/><release version="0.3.0" date="2026-12-30"/></releases>
 </component>
